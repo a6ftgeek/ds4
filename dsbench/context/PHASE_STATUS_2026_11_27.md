@@ -25,8 +25,17 @@ Baseline at `15be8a3`, temperature 0, one slot:
 ## Phase 1 — packed KV rows (VERIFIED, closed; `49ce246`)
 
 Format: FP4 rows (1 E4M3 scale + 16 E2M1 nibbles per 16 values = 288 B for a
-512-wide row, 7.11×), bit-exact codec with host + device parity tests, writer,
-decode gather, prefill staging, all behind `DS4_ROCM_PACKED_KV`.
+512-wide row, 7.11×), bit-exact codec, writer, decode gather, prefill staging,
+all behind `DS4_ROCM_PACKED_KV`.
+
+Codec parity, both run for real with the engine stopped (the GPU had never been
+free before):
+
+```
+host   PASS: every block round-trips bit-exactly (fp4 + fp8, 10 cases)
+       fp4 288 B / fp8 528 B per 512-wide row (7.11x / 3.88x)
+device device vs host packed bytes+floats: PASS (0 diffs)     [gfx1151]
+```
 
 Measured with the flag genuinely active (see the ENVV note below):
 

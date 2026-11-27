@@ -1,0 +1,44 @@
+{
+  "short": {
+    "content": "Seven is a prime number that has fascinated mathematicians and cultures for millennia.",
+    "reasoning": "We need answer exactly one sentence about number seven. Need comply. One sentence. No extra. Ensure exactly one sentence. Could be \"Seven is a prime number that has fascinated mathematicians and cultures for millennia.\" That's one sentence. Need exactly one sentence. Final only.",
+    "finish": "stop",
+    "usage": {
+      "prompt_tokens": 40,
+      "completion_tokens": 69,
+      "total_tokens": 109,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 40
+      }
+    }
+  },
+  "ctx4k": {
+    "content": "The first word of the text above is kernel.",
+    "reasoning": "We need answer exactly one sentence naming first word of text above. The text above starts \"kernel register vector...\" So first word is \"kernel\". Need reply exactly one sentence naming the first word. Could be \"The first word of the text above is kernel.\" That's one sentence. Ensure exactly one sentence. No extra.",
+    "finish": "stop",
+    "usage": {
+      "prompt_tokens": 118,
+      "completion_tokens": 76,
+      "total_tokens": 194,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 118
+      }
+    }
+  },
+  "toolish": {
+    "content": "{\"op\":\"edit\",\"path\":\"a.py\",\"old\":\"x\",\"new\":\"y\"}",
+    "reasoning": "We need answer only JSON object. Need infer task? User says \"Return only a JSON object {\"op\":\"edit\",\"path\":\"a.py\",\"old\":\"x\",\"new\":\"y\"} and nothing else.\" They likely want exactly that? Need comply. But maybe they expect JSON with op edit path a.py old x new y. We should output only JSON object. No markdown. Ensure valid JSON. \n",
+    "finish": "stop",
+    "usage": {
+      "prompt_tokens": 57,
+      "completion_tokens": 101,
+      "total_tokens": 158,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 57
+      }
+    }
+  }
+}

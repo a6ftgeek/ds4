@@ -179,14 +179,18 @@ def do_compare(labels):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["run", "compare"])
-    ap.add_argument("labels", nargs="+")
+    ap.add_argument("labels", nargs="*")
+    ap.add_argument("--label", default=None)
     ap.add_argument("--env", default="")
     args = ap.parse_args()
     if args.mode == "run":
-        if len(args.labels) != 1:
-            sys.exit("run takes exactly one label")
-        do_run(args.labels[0], args.env.strip())
+        label = args.label or (args.labels[0] if args.labels else None)
+        if not label:
+            sys.exit("run needs --label NAME")
+        do_run(label, args.env.strip())
     else:
+        if not args.labels:
+            sys.exit("compare needs at least one label")
         do_compare(args.labels)
 
 

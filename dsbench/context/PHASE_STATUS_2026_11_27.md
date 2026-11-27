@@ -47,6 +47,20 @@ Measured with the flag genuinely active (see the ENVV note below):
 | decode 4K | ~13.0 t/s | ~12.5 t/s | neutral |
 | greedy A/B (3 prompts) | — | **IDENTICAL** | bit-exact |
 
+**Decode A/B, two samples each (the decision that mattered):**
+
+| prompt | plain | packed | delta |
+|---|---:|---:|---:|
+| free-form | 10.93 | 10.08 | −7.8 % |
+| code-repeat | 9.21 | 8.41 | −8.7 % |
+| quote-repeat | 9.94 | 9.74 | −2.0 % |
+
+Packed decode is consistently 5–9 % slower (the per-token gather unpacks up to
+512 rows × 40 layers), outside the 2 % bar, so **the flag stays off**. Prefill is
+neutral (222.8 vs 223.5 s) and the memory saving is real (−4.3 GiB), so it
+remains a good lever if the stack ever becomes memory-bound rather than
+latency-bound. `spec_ab.py` now records all of this reproducibly.
+
 **Premise unreachable:** the per-session *fixed* workspace is ~12.8 GiB, so two
 1M sessions need ~29 GiB against a 25.2 GiB graph budget, and even two 512K
 sessions need ~27 GiB. No row format can buy a concurrent slot on this model;

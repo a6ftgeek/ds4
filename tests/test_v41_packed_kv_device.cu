@@ -16,6 +16,15 @@
 #include <cstring>
 
 #include "../ds4_kv_pack.h"
+#if defined(__HIPCC__)
+#include "../rocm/ds4_rocm_kv_pack.cuh"
+/* Reference the production kernels so this TU compiles them. */
+static void *kg_kernel_refs[] = {
+    (void *)ds41_kv_pack_fp4_rows_kernel,
+    (void *)ds41_kv_unpack_fp4_rows_kernel,
+    (void *)ds41_kv_gather_unpack_fp4_kernel,
+};
+#endif
 
 #define WIDTH 512u
 

@@ -76889,10 +76889,11 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         }
         s->ds41_graph_ready = true;
         s->ds41_graph.quality = e->quality;
-        if (e->dspark && e->dspark_weights.v41) {
-            s->ds41_graph.dspark = e->dspark_weights.v41 ?
-                ds41_dspark_alloc(&e->dspark_weights) :
-                (ds41_ngram_enabled() ? ds41_dspark_alloc(NULL) : NULL);
+        /* The n-gram drafter needs a verify session but no weights, and it does
+         * not set --dspark, so the DSpark flag cannot be the only way in. */
+        if ((e->dspark && e->dspark_weights.v41) || ds41_ngram_enabled()) {
+            s->ds41_graph.dspark = (e->dspark && e->dspark_weights.v41) ?
+                ds41_dspark_alloc(&e->dspark_weights) : ds41_dspark_alloc(NULL);
             if (!s->ds41_graph.dspark) {
                 ds41_graph_free(&s->ds41_graph);
                 free(s);

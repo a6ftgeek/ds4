@@ -91,7 +91,10 @@ container() {  # container <rank> <binary> <extra args...>
 }
 
 worker_ok() {  # worker_ok <host>
-    [ "$("${SSH[@]}" "$1" 'pgrep -x ds4 2>/dev/null | wc -l' 2>/dev/null)" -ge 1 ]
+    local n
+    n=$("${SSH[@]}" "$1" 'pgrep -x ds4 2>/dev/null | wc -l' 2>/dev/null || true)
+    n=${n//[!0-9]/}          # empty ssh result / CR / warnings -> 0
+    [ "${n:-0}" -ge 1 ]
 }
 
 stop_ranks() {
@@ -106,7 +109,9 @@ stop_ranks() {
         local live
         live=$(pgrep -x ds4-server 2>/dev/null | wc -l)
         for h in node2 node3 node4; do
-            live=$((live + $("${SSH[@]}" "$h" 'pgrep -x ds4 2>/dev/null | wc -l' 2>/dev/null)))
+            local n
+            n=$("${SSH[@]}" "$h" 'pgrep -x ds4 2>/dev/null | wc -l' 2>/dev/null || true)
+            live=$((live + ${n:-0}))
         done
         [ "$live" -eq 0 ] && return 0
         sleep 1
@@ -149,7 +154,7 @@ do_start() {
         return 1
     fi
     stop_ranks
-    start_workers || return 1
+    start_workers || { stop_ranks; return 1; }
 
     mkdir -p "$LOGDIR"
     local log=/dev/null

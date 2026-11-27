@@ -52,7 +52,34 @@ Measured with the flag genuinely active (see the ENVV note below):
 sessions need ~27 GiB. No row format can buy a concurrent slot on this model;
 packing only shrinks a session that already fits. Left available, off by default.
 
-## Phase 2 — cheap batched verify gate (investigated; not viable)
+## Phase 2 — cheap batched verify gate (CORRECTED: promising, not dead)
+
+### Re-analysis from the measured points (2026-11-27, while the cluster was down)
+
+Two measured block costs — 2 rows = 210 ms, 6 rows = 460 ms — give a straight
+line: **slope 62.5 ms/row, intercept 85 ms**. A row does 40 layers × 2 gates =
+80 exchanges, so 62.5/80 = **0.78 ms per exchange**, matching the single-row
+gate cost. The verify block is therefore **ring-exchange-bound, not
+compute-bound**.
+
+The earlier "6 sequential decode layers of compute, so break-even at best"
+conclusion was wrong, and so was the claim that batching is a dead end — for a
+specific reason: **every measurement so far ran with the FFN batching flag OFF**
+(`DS4_VERIFY_BATCH_FFN_GATE` was never set), so each row paid all 80 exchanges.
+
+Expected gains, from the same linear model:
+
+| configuration | exchanges per 6-row block | block | per token | t/s |
+|---|---:|---:|---:|---:|
+| today (both gates per row) | 480 | 460 ms | 77 ms | 13 |
+| FFN gate batched (flag exists today) | 280 | ~271 ms | 45 ms | 22 |
+| both gates batched (Phase 2 work) | 80 | ~150 ms | 25 ms | **~37-40** |
+
+So the two levers are (1) set `DS4_VERIFY_BATCH_FFN_GATE=1` — zero new code —
+and (2) batch the attention-output gate too, the deferred-gate change designed in
+`PHASE2_VERIFY_GATE_PLAN.md`.
+
+### What was investigated before
 
 - The "16-deep sliding window" already exists and is on by default
   (`ds4_tp_batch_block_begin_slots` → `tp_rdma_block_post_layer` →
@@ -66,8 +93,9 @@ packing only shrinks a session that already fits. Left available, off by default
 - Arithmetic: a 6-token block at 458 ms is ~76 ms/token versus 74 ms for plain
   decode — even at 5/5 acceptance, the current block is only break-even.
 
-**Conclusion:** neither the ring-gate rewrite nor compute batching makes a
-batched verify cheaper than just decoding the tokens one at a time.
+**Conclusion (superseded by the re-analysis above):** compute batching is still a
+dead end (`DS4_VERIFY_BATCHED_LAYER=1` measured 4.73 t/s), but the gate batching
+is not — it was simply never switched on.
 
 ## Phase 3 — zero-weight n-gram drafter (implemented; net loss)
 

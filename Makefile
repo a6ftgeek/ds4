@@ -1411,6 +1411,12 @@ tests/test_tp_ring: tests/test_tp_ring.o $(DS4_RING_OBJS)
 # The single-host form runs four ranks on loopback; use
 # `./tests/test_tp_ring <rank> <world> <ip,ip,...> <port>` for a real ring.
 .PHONY: test-tp-ring
+# Device build check for the packed KV codec: compiles the header into a HIP
+# translation unit (device + host passes). Compile only - it never touches the
+# GPU, so it is safe to run while ds4-tp4 is serving.
+check-v41-packed-kv-device: tests/test_v41_packed_kv_device.cu ds4_kv_pack.h
+	$(HIPCC) -x hip -O2 -std=c++17 -Wall -c tests/test_v41_packed_kv_device.cu -o tests/test_v41_packed_kv_device.o
+
 # Packed KV codec parity: no GPU, no link against the engine objects.
 # Compiled without -ffast-math on purpose: the test asserts bitwise equality
 # of IEEE results, and -ffast-math (implies -fno-signed-zeros) is allowed to

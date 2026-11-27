@@ -33,23 +33,34 @@
 
 #include <math.h>
 #include <stdint.h>
-#include <string.h>
+#include <string.h>   /* host-only builds; device bodies avoid mem* */
+
+/* The engine compiles this header for both the host and the GPU: the kernels
+ * write and read packed rows with the very same functions the parity test
+ * exercises, so there is one implementation of the layout, not two. */
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define DS41_KV_HD __host__ __device__ inline
+#else
+#define DS41_KV_HD static inline
+#endif
 
 /* ---- shared rounding primitives (mirror ds4.c) ---------------------------- */
 
-static inline float ds41_kv_bf16(float x) {
-    uint32_t bits;
-    memcpy(&bits, &x, sizeof(bits));
+DS41_KV_HD float ds41_kv_bf16(float x) {
+    /* union punning: memcpy is a host function and HIP rejects it in a
+     * __host__ __device__ body. */
+    union { float f; uint32_t u; } v;
+    v.f = x;
+    uint32_t bits = v.u;
     if ((bits & 0x7f800000u) != 0x7f800000u) {
         bits += 0x7fffu + ((bits >> 16u) & 1u);
     }
-    bits &= 0xffff0000u;
-    memcpy(&x, &bits, sizeof(x));
-    return x;
+    v.u = bits & 0xffff0000u;
+    return v.f;
 }
 
 /* E4M3 value table: exp 0 is subnormal, exp 15 is the 448 clamp. */
-static inline float ds41_kv_e4m3_value(int i) {
+DS41_KV_HD float ds41_kv_e4m3_value(int i) {
     static const float exp_scale[16] = {
         0.0f, 0.015625f, 0.03125f, 0.0625f,
         0.125f, 0.25f, 0.5f, 1.0f,
@@ -64,7 +75,7 @@ static inline float ds41_kv_e4m3_value(int i) {
 }
 
 /* Nearest E4M3 magnitude index for |x| (the encode half of ds4's CPU helper). */
-static inline int ds41_kv_e4m3_index(float x) {
+DS41_KV_HD int ds41_kv_e4m3_index(float x) {
     const float ax = fminf(fabsf(x), 448.0f);
     int lo = 0;
     int hi = 126;
@@ -89,19 +100,19 @@ static inline int ds41_kv_e4m3_index(float x) {
 }
 
 /* Nearest representable E4M3 value, sign preserved. */
-static inline float ds41_kv_e4m3_round(float x) {
+DS41_KV_HD float ds41_kv_e4m3_round(float x) {
     const float sign = x < 0.0f ? -1.0f : 1.0f;
     return sign * ds41_kv_e4m3_value(ds41_kv_e4m3_index(x));
 }
 
 /* E2M1 magnitudes: 0, .5, 1, 1.5, 2, 3, 4, 6. */
-static inline float ds41_kv_e2m1_value(int i) {
+DS41_KV_HD float ds41_kv_e2m1_value(int i) {
     static const float values[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     return values[i & 7];
 }
 
 /* Nearest E2M1 index for |x| (the encode half of ds4's CPU helper). */
-static inline int ds41_kv_e2m1_index(float x) {
+DS41_KV_HD int ds41_kv_e2m1_index(float x) {
     const float ax = fminf(fabsf(x), 6.0f);
     int best = 0;
     float best_diff = fabsf(ax - ds41_kv_e2m1_value(0));
@@ -115,23 +126,23 @@ static inline int ds41_kv_e2m1_index(float x) {
     return best;
 }
 
-static inline float ds41_kv_e2m1_round(float x) {
+DS41_KV_HD float ds41_kv_e2m1_round(float x) {
     const float sign = x < 0.0f ? -1.0f : 1.0f;
     return sign * ds41_kv_e2m1_value(ds41_kv_e2m1_index(x));
 }
 
 /* pow2 ceiling used by the E8M0-scaled paths. */
-static inline float ds41_kv_pow2_ceil(float x) {
+DS41_KV_HD float ds41_kv_pow2_ceil(float x) {
     return ldexpf(1.0f, (int)ceilf(log2f(x)));
 }
 
 /* IEEE sign bit.  signbit() is not usable here: the engine builds with
  * -ffast-math, which implies -fno-signed-zeros and lets the compiler fold
  * signbit(-0.0f) to false.  The packed code must reproduce -0.0 exactly. */
-static inline int ds41_kv_sign_bit(float x) {
-    uint32_t bits;
-    memcpy(&bits, &x, sizeof(bits));
-    return (int)(bits >> 31u) & 1;
+DS41_KV_HD int ds41_kv_sign_bit(float x) {
+    union { float f; uint32_t u; } v;
+    v.f = x;
+    return (int)(v.u >> 31u) & 1;
 }
 
 /* ---- layout -------------------------------------------------------------- */
@@ -140,7 +151,7 @@ static inline int ds41_kv_sign_bit(float x) {
 #define DS41_KV_FP8_BLOCK 32
 
 /* Bytes one row occupies when packed. */
-static inline uint64_t ds41_kv_packed_row_bytes(int fp4, uint32_t width) {
+DS41_KV_HD uint64_t ds41_kv_packed_row_bytes(int fp4, uint32_t width) {
     const uint32_t block = fp4 ? DS41_KV_FP4_BLOCK : DS41_KV_FP8_BLOCK;
     if (width == 0 || (width % block) != 0) return 0;
     const uint32_t blocks = width / block;
@@ -155,7 +166,7 @@ static inline uint64_t ds41_kv_packed_row_bytes(int fp4, uint32_t width) {
  * float form; the scale is derived from the block peak the same way the kernel
  * derives it, so packing raw and packing already-rounded input agree.
  */
-static inline void ds41_kv_pack_fp4_row(const float *src, uint8_t *dst, uint32_t width) {
+DS41_KV_HD void ds41_kv_pack_fp4_row(const float *src, uint8_t *dst, uint32_t width) {
     const uint32_t blocks = width / DS41_KV_FP4_BLOCK;
     for (uint32_t b = 0; b < blocks; b++) {
         const float *row = src + (uint64_t)b * DS41_KV_FP4_BLOCK;
@@ -168,7 +179,7 @@ static inline void ds41_kv_pack_fp4_row(const float *src, uint8_t *dst, uint32_t
          * E4M3 value of max(peak, 6/512) / 6. */
         const float scale = ds41_kv_e4m3_round(fmaxf(peak, 0.01171875f) / 6.0f);
         uint8_t *codes = dst + (uint64_t)b * 9u + 1u;
-        memset(codes, 0, 8);
+        for (int k = 0; k < 8; k++) codes[k] = 0;
         for (uint32_t i = 0; i < DS41_KV_FP4_BLOCK; i++) {
             const float v = ds41_kv_bf16(row[i]);
             const int q = ds41_kv_e2m1_index(fabsf(v) / scale);
@@ -181,11 +192,11 @@ static inline void ds41_kv_pack_fp4_row(const float *src, uint8_t *dst, uint32_t
     }
 }
 
-static inline float ds41_kv_e4m3_from_index(int index) {
+DS41_KV_HD float ds41_kv_e4m3_from_index(int index) {
     return ds41_kv_e4m3_value(index & 0x7f);
 }
 
-static inline void ds41_kv_unpack_fp4_row(const uint8_t *src, float *dst, uint32_t width) {
+DS41_KV_HD void ds41_kv_unpack_fp4_row(const uint8_t *src, float *dst, uint32_t width) {
     const uint32_t blocks = width / DS41_KV_FP4_BLOCK;
     for (uint32_t b = 0; b < blocks; b++) {
         const float scale = ds41_kv_e4m3_from_index(src[(uint64_t)b * 9u]);
@@ -202,7 +213,7 @@ static inline void ds41_kv_unpack_fp4_row(const uint8_t *src, float *dst, uint32
 
 /* ---- FP8 raw-K rows: E8M0 scale, E4M3 codes ------------------------------- */
 
-static inline void ds41_kv_pack_fp8_row(const float *src, uint8_t *dst, uint32_t width) {
+DS41_KV_HD void ds41_kv_pack_fp8_row(const float *src, uint8_t *dst, uint32_t width) {
     const uint32_t blocks = width / DS41_KV_FP8_BLOCK;
     for (uint32_t b = 0; b < blocks; b++) {
         const float *row = src + (uint64_t)b * DS41_KV_FP8_BLOCK;
@@ -226,7 +237,7 @@ static inline void ds41_kv_pack_fp8_row(const float *src, uint8_t *dst, uint32_t
     }
 }
 
-static inline void ds41_kv_unpack_fp8_row(const uint8_t *src, float *dst, uint32_t width) {
+DS41_KV_HD void ds41_kv_unpack_fp8_row(const uint8_t *src, float *dst, uint32_t width) {
     const uint32_t blocks = width / DS41_KV_FP8_BLOCK;
     for (uint32_t b = 0; b < blocks; b++) {
         const int exponent = (int)src[(uint64_t)b * 33u] - 127;

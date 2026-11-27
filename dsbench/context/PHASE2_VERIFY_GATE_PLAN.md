@@ -79,6 +79,40 @@ land near **~100 ms** instead of 446 ms.
   gate must match two consecutive plain-decode steps exactly (`DS4_DSPARK_STATS`
   acceptance aside — compare logits via the block's declared rows).
 
+## Call chain, as measured
+
+```
+ds41_graph_step_batch (ds4.c:44578)
+  layer loop il
+    if (g->verify_prefix)  { ... ds4.c:44696 ... continue; }   <-- verify rows
+        for i in count:  ds41_graph_before_moe(&row, model, layer, il)
+            = ds41_graph_before_attention
+            + ds41_attention(&row, il, false)      <-- its ATTENTION GATE runs here
+                 ROCm tp_world==4 -> ds41_attention_expand(...)
+                    -> ds41_sum_partial(g, g->block, il, DS4_TP_GATE_ATTN)   [per row]
+            + ds41_graph_after_attention
+        if (batch_ffn) for i: ds41_moe_partial(..., true) + stage row.block -> g->tp_out[FFN slot]
+        if (batch_ffn) ds41_sum_partial_batch(g, active.block, il, FFN, rows)   [one gate]
+        for i: ds41_graph_after_moe(...)
+```
+
+So the split is at `ds41_graph_before_moe`: the attention *compute* must stay
+per row, but the `ds41_sum_partial(... DS4_TP_GATE_ATTN)` call inside
+`ds41_attention_expand` has to be deferred, exactly the way the FFN gate already
+defers through `ds41_moe_partial(..., shared_down=true)` + the `g->tp_out[FFN]`
+staging copy.
+
+### Open question before editing (ring-safety)
+
+How does the single-row `g->tp_out[slot]` the producers write relate to the
+`g->tp_batch_out[slot]` that `ds4_gpu_tp_batch_gate_encode(slot, count)` and
+`ds41_sum_partial_batch` operate on? The FFN path stages `g->rows_view[i].block
+-> g->tp_out[FFN slot]` once per row and then calls the batch exchange, so the
+aliasing is implicit somewhere between `tp_out` and `tp_batch_out` (slab
+offsets `ds4_tp_slab_batch_out_offset` vs `tp->out_off`). Read
+`ds4_gpu_tp_batch_gate_encode` in `ds4_tp.c` and `ds4_tp_slab_batch_out_offset`
+first; a wrong assumption there is a ring desync, not a wrong number.
+
 ## Order of work
 
 1. Batching the attention gate needs a drafter to exercise it. DSpark at 1M

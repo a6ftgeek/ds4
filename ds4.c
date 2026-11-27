@@ -41413,10 +41413,10 @@ static uint64_t ds41_comp_row_bytes(void) {
     return ds41_packed_kv() ? ds41_kv_packed_row_bytes(1, width) : (uint64_t)width * sizeof(float);
 }
 
-/* Bytes one index ring row occupies. */
+/* Bytes one index ring row occupies.  The index ring stays F32 in the packed
+ * phase; only the compressed ring below is packed. */
 static uint64_t ds41_index_row_bytes(void) {
-    const uint32_t width = (uint32_t)DS4_N_INDEXER_HEAD_DIM;
-    return ds41_packed_kv() ? ds41_kv_packed_row_bytes(1, width) : (uint64_t)width * sizeof(float);
+    return (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
 }
 
 static ds4_context_memory ds41_graph_memory(uint32_t ctx) {
@@ -41956,8 +41956,17 @@ static bool ds41_rope(ds4_gpu_tensor *x, uint32_t heads, uint32_t width,
 }
 
 /* One key row roped, quantized and stored into its cache row. */
-static bool ds41_rope_store(ds4_gpu_tensor *x, ds4_gpu_tensor *cache, uint64_t offset, uint32_t width,
-                            uint32_t il, uint32_t pos, ds4_v41_activation_format format) {
+/* `row` names the destination row: a packed row index for the compressed ring,
+ * a plain row index for the F32 rings. */
+static bool ds41_rope_store(ds4_gpu_tensor *x, ds4_gpu_tensor *cache, uint64_t row, uint32_t width,
+                            uint32_t il, uint32_t pos, ds4_v41_activation_format format,
+                            bool packed) {
+    if (packed) {
+        return ds41_rope(x, 1, width, il, pos, false) &&
+            ds4_gpu_dsv41_quantize(x, width, 1, format) &&
+            ds4_gpu_dsv41_kv_pack_rows(cache, row, x, 1);
+    }
+    const uint64_t offset = row * (uint64_t)width * sizeof(float);
     if (ds4_gpu_dsv41_rope_quantize(x, cache, offset, width, pos,
                                     ds4_layer_compress_ratio(il) != 0, format)) return true;
     return ds41_rope(x, 1, width, il, pos, false) &&
@@ -42207,11 +42216,11 @@ static bool ds41_attention_publish(ds41_gpu_graph *g, const ds4_model *m,
             if (!ds41_norm(g->latent, g->latent, m, l->attn_compressor_norm) ||
                 !ds41_matmul(g->index_k, m, l->indexer_attn_k, g->latent, true) ||
                 !ds41_norm(g->index_k, g->index_k, m, l->indexer_k_norm) ||
-                !ds41_rope_store(g->index_k, g->index_cache[owner], (uint64_t)(n_comp - 1u) * ds41_index_row_bytes(),
-                                 DS4_N_INDEXER_HEAD_DIM, il, rope_pos, DS4_V41_FP4_E8M0) ||
+                !ds41_rope_store(g->index_k, g->index_cache[owner], (uint64_t)(n_comp - 1u),
+                                 DS4_N_INDEXER_HEAD_DIM, il, rope_pos, DS4_V41_FP4_E8M0, false) ||
                 !ds41_index_bf16_store(g, owner, n_comp - 1u, 1) ||
-                !ds41_rope_store(g->latent, g->compressed[owner], (uint64_t)(n_comp - 1u) * ds41_comp_row_bytes(),
-                                 512, il, rope_pos, DS4_V41_FP4_E4M3)) return false;
+                !ds41_rope_store(g->latent, g->compressed[owner], (uint64_t)(n_comp - 1u),
+                                 512, il, rope_pos, DS4_V41_FP4_E4M3, ds41_packed_kv())) return false;
         }
     }
     return true;
@@ -42384,8 +42393,8 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
     g->kv_stored = false;
     if (!projected && !ds41_attention_project(g, m, l, (int)il, &q_roped)) return false;
     if ((!q_roped && !ds41_rope(g->q, heads, DS4_N_HEAD_DIM, il, pos, false)) ||
-        (!g->kv_stored && !ds41_rope_store(g->kv, g->window[il], (uint64_t)(pos % 128u) * 512u * 4u,
-                         DS4_N_HEAD_DIM, il, pos, DS4_V41_FP8_E8M0)) ||
+        (!g->kv_stored && !ds41_rope_store(g->kv, g->window[il], (uint64_t)(pos % 128u),
+                         DS4_N_HEAD_DIM, il, pos, DS4_V41_FP8_E8M0, false)) ||
         !ds41_attention_select(g, m, l, il)) return false;
 #ifdef __APPLE__
     /* with this step's RoPE table, the scalar decode's reduce writes the heads the low projection reads */
@@ -42396,12 +42405,18 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
     const uint32_t n_raw = pos + 1u < 128u ? pos + 1u : 128u;
     const uint64_t sinks = l->attn_sinks->abs_offset + (uint64_t)head0 * sizeof(float);
     /* the staging kernel gathers the selected rows itself where it applies */
-    const bool staged = n_comp && ds4_gpu_dsv41_attention_decode(g->heads, m->map, m->size, sinks,
+    /* The staged decode reads the compressed ring directly, so packed rows must
+     * take the gather path instead. */
+    const bool staged = !ds41_packed_kv() && n_comp &&
+        ds4_gpu_dsv41_attention_decode(g->heads, m->map, m->size, sinks,
             g->q, g->window[il], n_raw, 128, (pos + 1u - n_raw) % 128u, g->compressed[owner],
             g->selected_comp, g->selected_kv, n_comp, attended, heads, DS4_N_HEAD_DIM);
     const bool decoded = staged ||
-        ((!n_comp || ds4_gpu_dsv41_gather_kv(g->selected_kv, g->compressed[owner],
-                                             g->selected_comp, n_comp, attended)) &&
+        ((!n_comp || (ds41_packed_kv()
+                          ? ds4_gpu_dsv41_gather_kv_packed(g->selected_kv, g->compressed[owner],
+                                                           g->selected_comp, n_comp, attended)
+                          : ds4_gpu_dsv41_gather_kv(g->selected_kv, g->compressed[owner],
+                                                    g->selected_comp, n_comp, attended))) &&
          ds4_gpu_attention_decode_heads_tensor(g->heads, m->map, m->size, sinks,
             g->q, g->window[il], n_raw, 128, (pos + 1u - n_raw) % 128u,
             g->selected_kv, 0, attended, NULL, 0,
@@ -43198,8 +43213,10 @@ static bool ds41_attention_publish_batch(ds41_gpu_graph *g, ds41_prefill_row *b,
         ds4_gpu_dsv41_rope_stride(b->latent, DS4_N_HEAD_DIM, 1, rows,
                                   first * ratio, ratio, true, false) &&
         ds4_gpu_dsv41_quantize(b->latent, DS4_N_HEAD_DIM, rows, DS4_V41_FP4_E4M3) &&
-        ds4_gpu_tensor_copy(g->compressed[owner], (uint64_t)first * ds41_comp_row_bytes(),
-            b->latent, 0, (uint64_t)rows * ds41_comp_row_bytes());
+        (ds41_packed_kv()
+            ? ds4_gpu_dsv41_kv_pack_rows(g->compressed[owner], (uint64_t)first, b->latent, rows)
+            : ds4_gpu_tensor_copy(g->compressed[owner], (uint64_t)first * ds41_comp_row_bytes(),
+                b->latent, 0, (uint64_t)rows * ds41_comp_row_bytes()));
 }
 
 /* Candidate selection for the rows of one index batch that see more than

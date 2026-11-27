@@ -1,8 +1,10 @@
 # Packed `comp_kv` — feasibility and implementation plan (2026-11-27)
 
-Status: **design only, no code yet.** Read this before spending time on the port:
-the measured per-session allocation says packing alone cannot reach the goal it
-was chosen for.
+Status: **codec landed and proven bit-exact** (`ds4_kv_pack.h`,
+`tests/test_v41_packed_kv.c`, `make test-v41-packed-kv`). The engine still stores
+FP32 rows; the write/read wiring is the next slice. Read section 1 before
+expecting packing to reach 3 slots at 1M - the measured per-session allocation
+says it cannot.
 
 ## 1. What the engine actually allocates (measured)
 
@@ -90,9 +92,10 @@ Writer stores the same (scale, code) the current kernel computes, so the reader'
 **Toggle:** `DS4_ROCM_PACKED_KV` (0 = today's FP32 rows, 1 = packed). Default 0
 until parity + a serving sweep pass, then default 1 with the env able to force 0.
 
-**Test first** (`tests/test_v41_packed_kv.c`, no GPU needed):
-1. codec: `unpack(pack(row))` equals the current in-place rounding, bitwise, over
-   random and adversarial rows (zeros, denormals, ±max, one huge value);
+**Test first** (`tests/test_v41_packed_kv.c`, no GPU needed) - implemented:
+1. **done** - codec: `unpack(pack(row))` equals the current in-place rounding,
+   bitwise, over 10 adversarial cases (zeros, -0.0, denormals, ±max, one huge
+   value). Row sizes: FP4 288 B (7.11x), FP8 528 B (3.88x);
 2. row size: `ds41_kv_row_bytes` matches the table above;
 3. then, on GPU, the kernel parity matrix: decode, mixed raw+compressed, prefill,
    indexed attention — packed vs unpacked logits, bit-exact.

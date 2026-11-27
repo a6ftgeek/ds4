@@ -1411,6 +1411,16 @@ tests/test_tp_ring: tests/test_tp_ring.o $(DS4_RING_OBJS)
 # The single-host form runs four ranks on loopback; use
 # `./tests/test_tp_ring <rank> <world> <ip,ip,...> <port>` for a real ring.
 .PHONY: test-tp-ring
+# Packed KV codec parity: no GPU, no link against the engine objects.
+# Compiled without -ffast-math on purpose: the test asserts bitwise equality
+# of IEEE results, and -ffast-math (implies -fno-signed-zeros) is allowed to
+# drop the sign of zero, which would make the reference disagree with the
+# device kernels this codec has to match.
+test-v41-packed-kv: tests/test_v41_packed_kv.c ds4_kv_pack.h
+	$(CC) -O2 -std=c99 -Wall -Wextra -fno-fast-math -fno-finite-math-only \
+		-o tests/test_v41_packed_kv tests/test_v41_packed_kv.c -lm
+	./tests/test_v41_packed_kv
+
 test-tp-ring: tests/test_tp_ring
 	@set -e; p=19730; rm -f /tmp/ds4-tp-ring-*.log; \
 	for r in 0 1 2 3; do \

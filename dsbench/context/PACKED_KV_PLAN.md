@@ -108,3 +108,26 @@ until parity + a serving sweep pass, then default 1 with the env able to force 0
    2 slots at ~1M or 3 at ~128K — not 3 at 1M.
 3. If 3 warm slots at 1M is a hard requirement, the change is **sharing or
    lazily allocating the 7.5 GiB per-session workspace**, not the KV format.
+
+## 6. Measured insertion points (2026-11-27, after the first wiring)
+
+The fan-out is much smaller than the 370 `comp_kv` references suggested, because
+every consumer either stages or gathers first:
+
+| path | how the compressed ring is read | work to pack |
+|---|---|---|
+| decode | `ds4_gpu_dsv41_gather_kv` copies <=512 selected rows into `g->selected_kv` | **done** (`gather_kv_packed`) |
+| decode, staged | `ds4_gpu_dsv41_attention_decode` reads the ring itself | skipped when packed |
+| prefill batch, `n_comp < 512` | `ds4_gpu_attention_decode_mixed_batch_heads_tensor` (`launch:470`) | its staging copy |
+| prefill batch, `n_comp >= 512` | `ds4_gpu_attention_indexed_mixed_batch_heads_tensor` (`launch:498`) | its staging copy |
+| prefill, raw only | `ds4_gpu_attention_decode_raw_batch_heads_tensor` (`launch:449`) | none |
+
+Both mixed paths already copy raw+comp into a scratch buffer through
+`attention_prefill_pack_mixed_kv_kernel` (`rocm/ds4_rocm_attention.cuh:451`,
+launched at `attention_launch.cuh:750` and `:944`). So packing those two paths
+means **one dequantizing variant of that pack kernel** plus a `packed` flag on
+the two wrappers - not porting the 8 attention kernels.
+
+`ds4.c` itself touches the ring in only 8 places (all now row-size aware):
+write at `42222`/`43217`, decode at `42412`-`42418`, prefill at `43392`/`43397`,
+payload span at `65713`, allocation at `41546`.

@@ -487,8 +487,23 @@ extern "C" int ds4_gpu_attention_decode_mixed_batch_heads_tensor(
         uint32_t                window,
         uint32_t                ratio,
         uint32_t                n_head,
-        uint32_t                head_dim) {
+        uint32_t                head_dim,
+        uint32_t                comp_kv_packed) {
     if (comp_kv_f16) return 0;
+    /* Packed compressed ring: stage it once as FP32 here, so the launch below and
+     * every kernel branch keep reading ordinary rows. cuda_tmp_alloc owns the
+     * lifetime past those launches. */
+    ds4_gpu_tensor comp_view;
+    if (comp_kv_packed && n_comp && comp_kv) {
+        const uint64_t need = (uint64_t)n_comp * head_dim * sizeof(float);
+        float *stage = (float *)cuda_tmp_alloc(need, "packed comp KV");
+        if (!stage ||
+            !ds4_gpu_dsv41_kv_unpack_rows_into(stage, comp_kv, n_comp, head_dim)) return 0;
+        comp_view = *comp_kv;
+        comp_view.ptr = stage;
+        comp_view.bytes = need;
+        comp_kv = &comp_view;
+    }
     return attention_decode_batch_launch(heads, model_map, model_size, sinks_offset,
                                       q, raw_kv, comp_kv, comp_mask, use_comp_mask,
                                       n_tokens, pos0, n_raw, raw_cap, raw_start,
@@ -515,8 +530,23 @@ extern "C" int ds4_gpu_attention_indexed_mixed_batch_heads_tensor(
         uint32_t                window,
         uint32_t                ratio,
         uint32_t                n_head,
-        uint32_t                head_dim) {
+        uint32_t                head_dim,
+        uint32_t                comp_kv_packed) {
     if (comp_kv_f16) return 0;
+    /* Packed compressed ring: stage it once as FP32 here, so the launch below and
+     * every kernel branch keep reading ordinary rows. cuda_tmp_alloc owns the
+     * lifetime past those launches. */
+    ds4_gpu_tensor comp_view;
+    if (comp_kv_packed && n_comp && comp_kv) {
+        const uint64_t need = (uint64_t)n_comp * head_dim * sizeof(float);
+        float *stage = (float *)cuda_tmp_alloc(need, "packed comp KV");
+        if (!stage ||
+            !ds4_gpu_dsv41_kv_unpack_rows_into(stage, comp_kv, n_comp, head_dim)) return 0;
+        comp_view = *comp_kv;
+        comp_view.ptr = stage;
+        comp_view.bytes = need;
+        comp_kv = &comp_view;
+    }
     if (!heads || !q || !raw_kv || !comp_kv || !topk || !model_map ||
         n_tokens == 0 || n_raw == 0 || raw_cap < n_raw || raw_start >= raw_cap ||
         n_comp == 0 || top_k == 0 ||

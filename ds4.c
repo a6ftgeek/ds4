@@ -25611,7 +25611,7 @@ static bool metal_graph_encode_decode_layer_phase(
                         g->raw_window,
                         ds4_layer_compress_ratio(il),
                         cuda_tp_heads,
-                        DS4_N_HEAD_DIM) != 0;
+                        DS4_N_HEAD_DIM, 0) != 0;
             } else if (ok) {
                 ok = ds4_gpu_attention_decode_heads_tensor(
                         &peer_heads_tail,
@@ -25666,7 +25666,7 @@ static bool metal_graph_encode_decode_layer_phase(
                         g->raw_window,
                         ds4_layer_compress_ratio(il),
                         cuda_tp_heads,
-                        DS4_N_HEAD_DIM) != 0;
+                        DS4_N_HEAD_DIM, 0) != 0;
             } else if (ok) {
                 ok = ds4_gpu_attention_decode_heads_tensor(metal_graph_heads(g),
                                                              model->map, model->size,
@@ -25723,7 +25723,7 @@ static bool metal_graph_encode_decode_layer_phase(
                     g->raw_window,
                     ds4_layer_compress_ratio(il),
                     tp_heads,
-                    DS4_N_HEAD_DIM) != 0;
+                    DS4_N_HEAD_DIM, 0) != 0;
             if (ok && decode_index_stage_profile) {
                 ok = metal_graph_indexer_stage_profile_boundary("decode_attention",
                                                                 il,
@@ -32741,7 +32741,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                               g->raw_window,
                                                                               ratio,
                                                                               attn_heads,
-                                                                              DS4_N_HEAD_DIM) != 0;
+                                                                              DS4_N_HEAD_DIM, 0) != 0;
                     if (ok && index_stage_profile) {
                         ok = metal_graph_indexer_stage_profile_boundary("attention",
                                                                         il,
@@ -32770,7 +32770,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                              g->raw_window,
                                                                              ratio,
                                                                              attn_heads,
-                                                                             DS4_N_HEAD_DIM) != 0;
+                                                                             DS4_N_HEAD_DIM, 0) != 0;
                 }
             }
             if (ok) batch_attention_done = true;
@@ -32864,7 +32864,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                           g->raw_window,
                                                                           ratio,
                                                                           attn_heads,
-                                                                          DS4_N_HEAD_DIM) != 0;
+                                                                          DS4_N_HEAD_DIM, 0) != 0;
                 ds4_gpu_tensor_free(tp_topk);
                 if (ok && index_stage_profile) {
                     ok = metal_graph_indexer_stage_profile_boundary("attention",
@@ -32894,7 +32894,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                           g->raw_window,
                                                                           ratio,
                                                                           attn_heads,
-                                                                          DS4_N_HEAD_DIM) != 0;
+                                                                          DS4_N_HEAD_DIM, 0) != 0;
                 if (ok && index_stage_profile) {
                     ok = metal_graph_indexer_stage_profile_boundary("attention",
                                                                     il,
@@ -33058,7 +33058,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                               g->raw_window,
                                                                               ratio,
                                                                               attn_heads,
-                                                                              DS4_N_HEAD_DIM) != 0;
+                                                                              DS4_N_HEAD_DIM, 0) != 0;
                 } else if (ok) {
                     ok = ds4_gpu_attention_decode_heads_tensor(heads_view,
                                                                  model->map,
@@ -41490,10 +41490,6 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     memset(g, 0, sizeof(*g));
     g->table[0].fd = g->table[1].fd = -1;
     if (!ctx || ctx > 1048576 || DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) return false;
-    if (ds41_packed_kv()) {
-        fprintf(stderr, "ds4: DS4_ROCM_PACKED_KV is not wired yet; the packed readers are still landing\n");
-        return false;
-    }
     g->ctx = ctx;
     g->prefill_cap = ds41_prefill_limit(ctx);
     g->carry_cap = ds41_carry_cap(ctx);
@@ -43391,12 +43387,13 @@ static bool ds41_attention_batch(ds41_gpu_graph *g, const ds4_model *m,
         ok = ds4_gpu_attention_decode_mixed_batch_heads_tensor(b->heads, m->map, m->size,
             sinks, b->q, g->raw_prefill, g->compressed[owner], 0, NULL, 0,
             count, start, n_raw, g->prefill_cap + 128u, 0, n_comp, 128, ratio,
-            heads, DS4_N_HEAD_DIM);
+            heads, DS4_N_HEAD_DIM, ds41_packed_kv() ? 1u : 0u);
     } else {
         ok = ds4_gpu_attention_indexed_mixed_batch_heads_tensor(b->heads, m->map, m->size,
             sinks, b->q, g->raw_prefill, g->compressed[owner], 0,
             b->selected_comp, count, start, n_raw, g->prefill_cap + 128u, 0, n_comp,
-            DS4_N_INDEXER_TOP_K, 128, ratio, heads, DS4_N_HEAD_DIM);
+            DS4_N_INDEXER_TOP_K, 128, ratio, heads, DS4_N_HEAD_DIM,
+            ds41_packed_kv() ? 1u : 0u);
     }
     if (!ok) return false;
     if (!ds4_gpu_dsv41_quantize(b->heads, heads * DS4_N_HEAD_DIM, count, DS4_V41_BF16) ||

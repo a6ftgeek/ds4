@@ -17,6 +17,7 @@
 # usage: bash launch_tp4_best.sh {start|stop|status|restart}
 #
 # env: CTX (1048576)      NTOK (256)         MODEL (V4.1 Q4 path)
+#      BATCHED (1)       concurrent warm KV slots (ds4-server --batched-session)
 #      BIND (0.0.0.0)     PORT (8000)        RING_PORT (19730)
 #      VISION (1)         VIS_MODEL (V4.1 vision GGUF)
 #      TP_CORE (2)        QP_TIMEOUT (14)    ENVV (extra in-container env)
@@ -167,12 +168,12 @@ do_start() {
         # would be attributed to the container scope in journald. Pipe it
         # through systemd-cat so Cockpit's ds4-tp4 unit log shows it too.
         ( cd "$REPO" && container 0 ./ds4-server --role coordinator \
-            --listen 0.0.0.0 "$RING_PORT" --host "$BIND" --port "$PORT" \
+            --listen 0.0.0.0 "$RING_PORT" --host "$BIND" --port "$PORT" --batched-session "${BATCHED:-1}" \
             "${trace[@]}" 2>&1 |
             systemd-cat -t ds4-tp4 ) &
     else
         ( cd "$REPO" && container 0 ./ds4-server --role coordinator \
-            --listen 0.0.0.0 "$RING_PORT" --host "$BIND" --port "$PORT" \
+            --listen 0.0.0.0 "$RING_PORT" --host "$BIND" --port "$PORT" --batched-session "${BATCHED:-1}" \
             "${trace[@]}" ) \
             >"$log" 2>&1 &
     fi

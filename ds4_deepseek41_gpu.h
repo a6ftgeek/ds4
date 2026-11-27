@@ -318,6 +318,9 @@ int ds4_gpu_dsv41_kv_pack_rows(ds4_gpu_tensor *dst, uint64_t dst_row,
 int ds4_gpu_dsv41_gather_kv_packed(ds4_gpu_tensor *out, const ds4_gpu_tensor *source,
                                    const ds4_gpu_tensor *ids, uint32_t source_rows,
                                    uint32_t selected_rows);
+/* Unpack packed rows into a plain F32 scratch buffer. */
+int ds4_gpu_dsv41_kv_unpack_rows_into(float *dst, const ds4_gpu_tensor *src,
+                                      uint32_t rows, uint32_t width);
 
 #ifdef __cplusplus
 }

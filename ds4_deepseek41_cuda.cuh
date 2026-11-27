@@ -609,6 +609,10 @@ extern "C" int ds4_gpu_dsv41_gather_kv_packed(ds4_gpu_tensor *out, const ds4_gpu
                                                uint32_t selected_rows) {
     (void)out; (void)source; (void)ids; (void)source_rows; (void)selected_rows; return 0;
 }
+extern "C" int ds4_gpu_dsv41_kv_unpack_rows_into(float *dst, const ds4_gpu_tensor *src,
+                                                uint32_t rows, uint32_t width) {
+    (void)dst; (void)src; (void)rows; (void)width; return 0;
+}
 #endif
 
 /* A warp reuses each query across adjacent keys. Each key keeps its own

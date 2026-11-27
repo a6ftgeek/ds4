@@ -23,6 +23,9 @@
 #      TP_CORE (2)        QP_TIMEOUT (14)    ENVV (extra in-container env)
 #      DSPARK (0)         MTP_MODEL (V4.1 DSpark support GGUF)
 #      DSPARK_CONF ("")   DSPARK_EXACT (0)   DSPARK_STATS (0)
+#      MTP_DRAFT (4)     --mtp-draft; the server only speculates when
+#                        ds4_engine_mtp_draft_tokens() > 1, i.e. never
+#                        with the default of 1 even when --dspark is on.
 #      LOGDIR (/tmp/ds4-tp4)                 LOG_MODE (file|journal)
 #      START_TIMEOUT (900 seconds)
 #
@@ -59,6 +62,7 @@ MTP_MODEL=${MTP_MODEL:-gguf/DeepSeek-V4.1-Flash-DSpark.gguf}
 DSPARK_CONF=${DSPARK_CONF:-}
 DSPARK_EXACT=${DSPARK_EXACT:-0}
 DSPARK_STATS=${DSPARK_STATS:-0}
+MTP_DRAFT=${MTP_DRAFT:-4}
 TRACE_PATH=${TRACE_PATH:-}
 IPS=(192.168.1.101 192.168.1.102 192.168.1.103 192.168.1.104)
 HOSTS=(node1 node2 node3 node4)
@@ -72,7 +76,7 @@ if [ "$VISION" = 1 ]; then vis=(--vision "$VIS_MODEL"); fi
 
 spark=()
 if [ "$DSPARK" = 1 ]; then
-    spark=(--dspark --mtp-model "$MTP_MODEL")
+    spark=(--dspark --mtp-model "$MTP_MODEL" --mtp-draft "${MTP_DRAFT:-4}")
     [ -n "$DSPARK_CONF" ] && spark+=(--dspark-confidence "$DSPARK_CONF")
     [ "$DSPARK_EXACT" = 1 ] && spark+=(--mtp-exact-sampling)
 fi

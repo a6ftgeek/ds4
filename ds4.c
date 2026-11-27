@@ -88858,11 +88858,19 @@ static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int 
     bool ready = d && !e->quality && !e->dspark_strict && cap > 1 &&
         first_token != eos && g->pos && g->pos <= 1048576u - DS41_DRAFT_ROWS &&
         ds41_tp_batch_enabled(g);
+    /* DS4_DSPARK_READY_TRACE: which readiness term keeps the drafter idle. */
+    if (getenv("DS4_DSPARK_READY_TRACE"))
+        fprintf(stderr, "ds4: DSpark ready trace d=%d quality=%d strict=%d cap=%d "
+                "first=%d eos=%d pos=%u tp_batch=%d\n",
+                d != NULL, e->quality ? 1 : 0, e->dspark_strict ? 1 : 0, cap,
+                first_token, eos, g->pos, ds41_tp_batch_enabled(g) ? 1 : 0);
     /* Old session files contain target caches, not draft features. Warm the
      * window with ordinary decoding instead of inventing missing features. */
     if (ready) for (uint32_t pos = g->pos > 128u ? g->pos - 128u : 0; pos < g->pos; pos++)
         for (unsigned stage = 0; stage < 3; stage++)
             ready = ready && d->positions[stage][pos % 128u] == pos;
+    if (!ready && getenv("DS4_DSPARK_READY_TRACE"))
+        fprintf(stderr, "ds4: DSpark window not warm at pos=%u\n", g->pos);
     if (ready && ds4_session_cancelled(s)) {
         snprintf(err, errlen, "interrupted");
         return -1;

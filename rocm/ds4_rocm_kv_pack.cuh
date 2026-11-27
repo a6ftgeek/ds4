@@ -85,14 +85,14 @@ extern "C" int ds4_gpu_dsv41_gather_kv_packed(ds4_gpu_tensor *out, const ds4_gpu
         selected > n_comp || !per || src->bytes < (uint64_t)n_comp * per ||
         !dsv41_has_floats(out, (uint64_t)selected * width) ||
         !dsv41_has_floats(ids, selected)) return 0;
-    ds41_kv_gather_unpack_fp4_kernel<<<selected, 256, 0, cuda_decode_stream()>>>(
+    ds41_kv_gather_unpack_fp4_kernel<<<(selected + 255u) / 256u, 256, 0, cuda_decode_stream()>>>(
         (const uint8_t *)src->ptr, (const uint32_t *)ids->ptr,
         (float *)out->ptr, width, n_comp, selected);
     return cuda_ok(cudaGetLastError(), "V4.1 packed KV gather");
 }
 
 // Unpack `rows` packed rows into a plain FP32 buffer (scratch, not a tensor).
-// The batch attention launcher uses this to stage the compressed ring once, so
+// The batch attention wrappers use this to stage the compressed ring once, so
 // every existing kernel branch keeps reading FP32 rows unchanged.
 extern "C" int ds4_gpu_dsv41_kv_unpack_rows_into(float *dst, const ds4_gpu_tensor *src,
                                                  uint32_t rows, uint32_t width) {
@@ -102,7 +102,6 @@ extern "C" int ds4_gpu_dsv41_kv_unpack_rows_into(float *dst, const ds4_gpu_tenso
         (const uint8_t *)src->ptr, dst, width, rows);
     return cuda_ok(cudaGetLastError(), "V4.1 packed KV unpack");
 }
-
 #endif  // DS41_KV_PACK_HOST_OPS
 
 #endif  // DS4_ROCM_KV_PACK_CUH

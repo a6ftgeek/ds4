@@ -160,6 +160,10 @@ do_start() {
     mkdir -p "$LOGDIR"
     local log=/dev/null
     [ "$LOG_MODE" = file ] && log="$LOGDIR/r0.log"
+    # BATCHED=0 omits the flag entirely: MTP/speculative decode is refused
+    # while native session batching is on, so 0 is how the drafter runs.
+    local -a BATCHED_ARGS
+    [ "${BATCHED:-1}" = "0" ] || BATCHED_ARGS=(--batched-session "${BATCHED:-1}")
 
     # Coordinator in the background so this process can wait for readiness,
     # trap TERM, and then wait() -- that keeps a systemd unit honest.
@@ -168,12 +172,12 @@ do_start() {
         # would be attributed to the container scope in journald. Pipe it
         # through systemd-cat so Cockpit's ds4-tp4 unit log shows it too.
         ( cd "$REPO" && container 0 ./ds4-server --role coordinator \
-            --listen 0.0.0.0 "$RING_PORT" --host "$BIND" --port "$PORT" --batched-session "${BATCHED:-1}" \
+            --listen 0.0.0.0 "$RING_PORT" --host "$BIND" --port "$PORT" "${BATCHED_ARGS[@]}" \
             "${trace[@]}" 2>&1 |
             systemd-cat -t ds4-tp4 ) &
     else
         ( cd "$REPO" && container 0 ./ds4-server --role coordinator \
-            --listen 0.0.0.0 "$RING_PORT" --host "$BIND" --port "$PORT" --batched-session "${BATCHED:-1}" \
+            --listen 0.0.0.0 "$RING_PORT" --host "$BIND" --port "$PORT" "${BATCHED_ARGS[@]}" \
             "${trace[@]}" ) \
             >"$log" 2>&1 &
     fi

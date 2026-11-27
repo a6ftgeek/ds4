@@ -594,6 +594,21 @@ extern "C" int ds4_gpu_dsv41_gather_kv(ds4_gpu_tensor *out, const ds4_gpu_tensor
     return cuda_ok(cudaGetLastError(), "V4.1 sparse KV gather");
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "rocm/ds4_rocm_kv_pack.cuh"
+#else
+/* Packed comp rows are a ROCm-only path; other backends keep F32 rows. */
+extern "C" int ds4_gpu_dsv41_kv_pack_rows(ds4_gpu_tensor *dst, uint64_t dst_row,
+                                           const ds4_gpu_tensor *src, uint32_t rows) {
+    (void)dst; (void)dst_row; (void)src; (void)rows; return 0;
+}
+extern "C" int ds4_gpu_dsv41_gather_kv_packed(ds4_gpu_tensor *out, const ds4_gpu_tensor *source,
+                                               const ds4_gpu_tensor *ids, uint32_t source_rows,
+                                               uint32_t selected_rows) {
+    (void)out; (void)source; (void)ids; (void)source_rows; (void)selected_rows; return 0;
+}
+#endif
+
 /* A warp reuses each query across adjacent keys. Each key keeps its own
  * accumulator and the same 128-element reduction tree. Grouped launches
  * cover a single fully visible row, so only the final group can be short. */

@@ -310,6 +310,15 @@ int ds4_gpu_dsv41_gather_kv(ds4_gpu_tensor *out, const ds4_gpu_tensor *source,
                            const ds4_gpu_tensor *ids, uint32_t source_rows,
                            uint32_t selected_rows);
 
+/* Packed comp-ring rows (DS4_ROCM_PACKED_KV): one packed FP4 row per
+ * quantized FP32 row. Returns 0 on unsupported backends. */
+int ds4_gpu_dsv41_kv_pack_rows(ds4_gpu_tensor *dst, uint64_t dst_row,
+                               const ds4_gpu_tensor *src, uint32_t rows);
+/* Packed counterpart of gather_kv: unpacks the selected rows into F32. */
+int ds4_gpu_dsv41_gather_kv_packed(ds4_gpu_tensor *out, const ds4_gpu_tensor *source,
+                                   const ds4_gpu_tensor *ids, uint32_t source_rows,
+                                   uint32_t selected_rows);
+
 #ifdef __cplusplus
 }
 #endif

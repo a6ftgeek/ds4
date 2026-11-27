@@ -25,6 +25,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "ds4_kv_pack.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
@@ -41393,6 +41394,31 @@ static uint64_t ds41_graph_bytes(uint32_t ctx) {
     return floats * sizeof(float) + sizeof(*g) + (uint64_t)DS4_N_VOCAB * 4u + packed + sort;
 }
 
+/* Packed comp/index ring rows.  DS4_ROCM_PACKED_KV selects the packed layout;
+ * it stays refused in ds41_graph_alloc until the writer and every reader are
+ * wired, so the flag can exist (and be A/B tested) without a silent corrupt
+ * mode in between. */
+static bool ds41_packed_kv(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("DS4_ROCM_PACKED_KV");
+        cached = (env && env[0] && strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+/* Bytes one compressed ring row occupies. */
+static uint64_t ds41_comp_row_bytes(void) {
+    const uint32_t width = (uint32_t)DS4_N_HEAD_DIM;
+    return ds41_packed_kv() ? ds41_kv_packed_row_bytes(1, width) : (uint64_t)width * sizeof(float);
+}
+
+/* Bytes one index ring row occupies. */
+static uint64_t ds41_index_row_bytes(void) {
+    const uint32_t width = (uint32_t)DS4_N_INDEXER_HEAD_DIM;
+    return ds41_packed_kv() ? ds41_kv_packed_row_bytes(1, width) : (uint64_t)width * sizeof(float);
+}
+
 static ds4_context_memory ds41_graph_memory(uint32_t ctx) {
     ds4_context_memory m = {.prefill_cap = ds41_prefill_limit(ctx),
                            .raw_cap = 128, .comp_cap = ctx + 1u};
@@ -41464,6 +41490,10 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     memset(g, 0, sizeof(*g));
     g->table[0].fd = g->table[1].fd = -1;
     if (!ctx || ctx > 1048576 || DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) return false;
+    if (ds41_packed_kv()) {
+        fprintf(stderr, "ds4: DS4_ROCM_PACKED_KV is not wired yet; the packed readers are still landing\n");
+        return false;
+    }
     g->ctx = ctx;
     g->prefill_cap = ds41_prefill_limit(ctx);
     g->carry_cap = ds41_carry_cap(ctx);
@@ -41513,8 +41543,8 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     }
     for (uint32_t i = 0; i < 4; i++) {
         const uint64_t cap = ctx / (i < 3 ? 2u : 1u) + 1u;
-        g->compressed[i] = ds4_gpu_tensor_alloc(cap * 512u * sizeof(float));
-        g->index_cache[i] = ds4_gpu_tensor_alloc(cap * 128u * sizeof(float));
+        g->compressed[i] = ds4_gpu_tensor_alloc(cap * ds41_comp_row_bytes());
+        g->index_cache[i] = ds4_gpu_tensor_alloc(cap * ds41_index_row_bytes());
         g->previous_kv[i] = ds4_gpu_tensor_alloc(512u * sizeof(float));
         g->previous_score[i] = ds4_gpu_tensor_alloc(512u * sizeof(float));
         if (!g->compressed[i] || !g->index_cache[i] || !g->previous_kv[i] || !g->previous_score[i]) goto fail;
@@ -42177,10 +42207,10 @@ static bool ds41_attention_publish(ds41_gpu_graph *g, const ds4_model *m,
             if (!ds41_norm(g->latent, g->latent, m, l->attn_compressor_norm) ||
                 !ds41_matmul(g->index_k, m, l->indexer_attn_k, g->latent, true) ||
                 !ds41_norm(g->index_k, g->index_k, m, l->indexer_k_norm) ||
-                !ds41_rope_store(g->index_k, g->index_cache[owner], (uint64_t)(n_comp - 1u) * 128u * 4u,
+                !ds41_rope_store(g->index_k, g->index_cache[owner], (uint64_t)(n_comp - 1u) * ds41_index_row_bytes(),
                                  DS4_N_INDEXER_HEAD_DIM, il, rope_pos, DS4_V41_FP4_E8M0) ||
                 !ds41_index_bf16_store(g, owner, n_comp - 1u, 1) ||
-                !ds41_rope_store(g->latent, g->compressed[owner], (uint64_t)(n_comp - 1u) * 512u * 4u,
+                !ds41_rope_store(g->latent, g->compressed[owner], (uint64_t)(n_comp - 1u) * ds41_comp_row_bytes(),
                                  512, il, rope_pos, DS4_V41_FP4_E4M3)) return false;
         }
     }
@@ -43162,14 +43192,14 @@ static bool ds41_attention_publish_batch(ds41_gpu_graph *g, ds41_prefill_row *b,
         ds4_gpu_dsv41_rope_stride(b->index_k, DS4_N_INDEXER_HEAD_DIM, 1, rows,
                                   first * ratio, ratio, true, false) &&
         ds4_gpu_dsv41_quantize(b->index_k, DS4_N_INDEXER_HEAD_DIM, rows, DS4_V41_FP4_E8M0) &&
-        ds4_gpu_tensor_copy(g->index_cache[owner], (uint64_t)first * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
-            b->index_k, 0, (uint64_t)rows * DS4_N_INDEXER_HEAD_DIM * sizeof(float)) &&
+        ds4_gpu_tensor_copy(g->index_cache[owner], (uint64_t)first * ds41_index_row_bytes(),
+            b->index_k, 0, (uint64_t)rows * ds41_index_row_bytes()) &&
         ds41_index_bf16_store(g, owner, first, rows) &&
         ds4_gpu_dsv41_rope_stride(b->latent, DS4_N_HEAD_DIM, 1, rows,
                                   first * ratio, ratio, true, false) &&
         ds4_gpu_dsv41_quantize(b->latent, DS4_N_HEAD_DIM, rows, DS4_V41_FP4_E4M3) &&
-        ds4_gpu_tensor_copy(g->compressed[owner], (uint64_t)first * DS4_N_HEAD_DIM * sizeof(float),
-            b->latent, 0, (uint64_t)rows * DS4_N_HEAD_DIM * sizeof(float));
+        ds4_gpu_tensor_copy(g->compressed[owner], (uint64_t)first * ds41_comp_row_bytes(),
+            b->latent, 0, (uint64_t)rows * ds41_comp_row_bytes());
 }
 
 /* Candidate selection for the rows of one index batch that see more than
@@ -65663,8 +65693,8 @@ static uint32_t ds41_state_spans(ds41_gpu_graph *g, uint32_t pos,
         spans[n++] = (ds41_state_span){g->window[il], (uint64_t)raw * 512u * 4u};
     for (uint32_t i = 0; i < 4; i++) {
         const uint32_t live = pos / (i < 3 ? 2u : 1u);
-        spans[n++] = (ds41_state_span){g->compressed[i], (uint64_t)live * 512u * 4u};
-        spans[n++] = (ds41_state_span){g->index_cache[i], (uint64_t)live * 128u * 4u};
+        spans[n++] = (ds41_state_span){g->compressed[i], (uint64_t)live * ds41_comp_row_bytes()};
+        spans[n++] = (ds41_state_span){g->index_cache[i], (uint64_t)live * ds41_index_row_bytes()};
         if (i < 3 && (pos & 1u)) {
             spans[n++] = (ds41_state_span){g->previous_kv[i], 512u * 4u};
             spans[n++] = (ds41_state_span){g->previous_score[i], 512u * 4u};
@@ -65940,7 +65970,7 @@ static uint64_t qwen4_payload_kv_bytes(uint32_t rows) {
     return (uint64_t)rows * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
 }
 static uint64_t qwen4_payload_ik_bytes(uint32_t rows) {
-    return (uint64_t)rows * DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    return (uint64_t)rows * ds41_index_row_bytes();
 }
 static uint64_t qwen4_payload_block_key_bytes(uint32_t rows) {
     return (uint64_t)(rows / 4u) * DS4_N_INDEXER_HEAD_DIM * 2u;
@@ -86519,11 +86549,11 @@ static bool metal_graph_encode_qkv_session_batch(
         metal_graph_borrow_tensor_view(
                 &kv_raw, metal_graph_batch_kv_raw(g),
                 (uint64_t)row_base * DS4_N_HEAD_DIM * sizeof(float),
-                (uint64_t)rows * DS4_N_HEAD_DIM * sizeof(float)) &&
+                (uint64_t)rows * ds41_comp_row_bytes()) &&
         metal_graph_borrow_tensor_view(
                 &kv, metal_graph_batch_kv(g),
                 (uint64_t)row_base * DS4_N_HEAD_DIM * sizeof(float),
-                (uint64_t)rows * DS4_N_HEAD_DIM * sizeof(float));
+                (uint64_t)rows * ds41_comp_row_bytes());
 
     ds4_gpu_attention_decode_row positions[DS4_GPU_ATTENTION_DECODE_BATCH_MAX];
     memset(positions, 0, sizeof(positions));

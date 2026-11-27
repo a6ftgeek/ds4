@@ -467,6 +467,45 @@ extern "C" int ds4_gpu_attention_decode_raw_batch_heads_tensor(
                                       n_head, head_dim);
 }
 
+/* Stage the packed compressed ring as FP32 for the kernels below.
+ *
+ * The V4.1 compressed KV is a shared latent: all 38 compressed layers read the
+ * same rows of one of four ratio-class rings, and every layer writes the same
+ * row for a given position. So the staged copy only changes when the ring or
+ * n_comp changes - not per layer. Staging per layer cost 12-19% of prefill
+ * TTFT; caching here brings it back to one unpack per ring per step.
+ *
+ * The buffer grows with the ring and lives for the process; at 1M context it is
+ * the size of one ring (2 GiB) against the 5 GiB the packed ring saves. */
+static float *g_packed_comp_stage;
+static uint64_t g_packed_comp_stage_bytes;
+static const void *g_packed_comp_stage_src;
+static uint32_t g_packed_comp_stage_rows;
+
+static int attention_stage_packed_comp(const ds4_gpu_tensor *comp_kv, uint32_t n_comp,
+                                       uint32_t head_dim, ds4_gpu_tensor *view) {
+    const uint64_t need = (uint64_t)n_comp * head_dim * sizeof(float);
+    if (g_packed_comp_stage_bytes < need) {
+        void *fresh = NULL;
+        if (cudaMalloc(&fresh, need) != cudaSuccess) return 0;
+        if (g_packed_comp_stage) cudaFree(g_packed_comp_stage);
+        g_packed_comp_stage = (float *)fresh;
+        g_packed_comp_stage_bytes = need;
+        g_packed_comp_stage_src = NULL;
+        g_packed_comp_stage_rows = 0;
+    }
+    if (g_packed_comp_stage_src != comp_kv->ptr || g_packed_comp_stage_rows != n_comp) {
+        if (!ds4_gpu_dsv41_kv_unpack_rows_into(g_packed_comp_stage, comp_kv, n_comp, head_dim))
+            return 0;
+        g_packed_comp_stage_src = comp_kv->ptr;
+        g_packed_comp_stage_rows = n_comp;
+    }
+    *view = *comp_kv;
+    view->ptr = g_packed_comp_stage;
+    view->bytes = need;
+    return 1;
+}
+
 extern "C" int ds4_gpu_attention_decode_mixed_batch_heads_tensor(
         ds4_gpu_tensor       *heads,
         const void             *model_map,
@@ -490,18 +529,9 @@ extern "C" int ds4_gpu_attention_decode_mixed_batch_heads_tensor(
         uint32_t                head_dim,
         uint32_t                comp_kv_packed) {
     if (comp_kv_f16) return 0;
-    /* Packed compressed ring: stage it once as FP32 here, so the launch below and
-     * every kernel branch keep reading ordinary rows. cuda_tmp_alloc owns the
-     * lifetime past those launches. */
     ds4_gpu_tensor comp_view;
     if (comp_kv_packed && n_comp && comp_kv) {
-        const uint64_t need = (uint64_t)n_comp * head_dim * sizeof(float);
-        float *stage = (float *)cuda_tmp_alloc(need, "packed comp KV");
-        if (!stage ||
-            !ds4_gpu_dsv41_kv_unpack_rows_into(stage, comp_kv, n_comp, head_dim)) return 0;
-        comp_view = *comp_kv;
-        comp_view.ptr = stage;
-        comp_view.bytes = need;
+        if (!attention_stage_packed_comp(comp_kv, n_comp, head_dim, &comp_view)) return 0;
         comp_kv = &comp_view;
     }
     return attention_decode_batch_launch(heads, model_map, model_size, sinks_offset,
@@ -533,18 +563,9 @@ extern "C" int ds4_gpu_attention_indexed_mixed_batch_heads_tensor(
         uint32_t                head_dim,
         uint32_t                comp_kv_packed) {
     if (comp_kv_f16) return 0;
-    /* Packed compressed ring: stage it once as FP32 here, so the launch below and
-     * every kernel branch keep reading ordinary rows. cuda_tmp_alloc owns the
-     * lifetime past those launches. */
     ds4_gpu_tensor comp_view;
     if (comp_kv_packed && n_comp && comp_kv) {
-        const uint64_t need = (uint64_t)n_comp * head_dim * sizeof(float);
-        float *stage = (float *)cuda_tmp_alloc(need, "packed comp KV");
-        if (!stage ||
-            !ds4_gpu_dsv41_kv_unpack_rows_into(stage, comp_kv, n_comp, head_dim)) return 0;
-        comp_view = *comp_kv;
-        comp_view.ptr = stage;
-        comp_view.bytes = need;
+        if (!attention_stage_packed_comp(comp_kv, n_comp, head_dim, &comp_view)) return 0;
         comp_kv = &comp_view;
     }
     if (!heads || !q || !raw_kv || !comp_kv || !topk || !model_map ||

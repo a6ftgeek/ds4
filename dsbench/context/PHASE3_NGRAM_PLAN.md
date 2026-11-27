@@ -77,3 +77,21 @@ what plain decode would have produced. The parity test is the 3-prompt A/B.
   weights, but that has to be confirmed by reading it before the first run.
 - Keep `DS4_NGRAM_DRAFT` default off; the unit's current default stays
   `BATCHED=0` at 1M with no drafter loaded.
+
+## Confirmed by reading the header (2026-11-27)
+
+- `ds41_dspark_verify` (`ds4_deepseek41_dspark.h:393`) touches only
+  `d->positions`, `d->target[]`, `d->window[]`, `d->old_raw`, `d->old_features`,
+  `d->verified[]`, `d->host_verified` — **no weights**. It runs the target model
+  over the block.
+- `ds41_dspark_commit` (`:476`) is also weights-free: it rewinds the target's
+  window/target/previous_kv/score/residual/pre/logits from `d->old_*` and
+  `d->verified[]`.
+- Every `d->weights` use is inside the drafter-only helpers (`ds41_dspark_stage*`,
+  the markov path, the propose tensor sizing), i.e. exactly the code an n-gram
+  proposer skips.
+
+So `ds41_ngram_alloc` can reuse the same allocation body with `dw == NULL`,
+skipping `markov_*`/`confidence*` (the only tensors sized from `dw`), and the
+guards are confined to the propose path. Verify + acceptance + rewind are
+untouched, which is why greedy losslessness is structural rather than argued.

@@ -41286,6 +41286,9 @@ typedef struct {
     ds4_gpu_tensor *previous_kv[4], *previous_score[4];
     ds4_gpu_tensor *verify_previous_kv[4], *verify_previous_score[4];
     bool verify_prefix;
+    /* DS4_VERIFY_BATCH_ATTN_GATE: this row's attention-output all-reduce is
+     * deferred to one block exchange for all verify rows (Phase 2). */
+    bool defer_attn_gate;
     bool score_selected_blocks;
     ds4_gpu_tensor *engram_q_norm[2], *engram_k_norm[2];
     ds41_prefill_row batch, *rows_view;
@@ -42167,6 +42170,13 @@ static bool ds41_attention_output(ds41_gpu_graph *g, const ds4_model *m,
 static bool ds41_attention_expand(ds41_gpu_graph *g, const ds4_model *m,
                                   const ds4_layer_weights *l, int rope_il, bool transformed) {
     if (!ds41_attention_low(g, m, l, rope_il, transformed)) return false;
+    if (g->defer_attn_gate) {
+        /* The block exchange sums every verify row's partial at once; the caller
+         * then quantizes and runs ds41_after_attention_batch for all rows. The
+         * fused expand path below folds the gate and the HC expand together, so
+         * it cannot be used when the gate is deferred. */
+        return ds41_attention_b(g, m, l, g->block);
+    }
     if (l->attn_output_b->type == DS4_TENSOR_Q8_0 && !ds41_expand_fusion_off() &&
         ds4_gpu_dsv41_matmul_expand_rows(g->after_attn, m->map, m->size, l->attn_output_b->abs_offset,
             l->attn_output_b->dim[0], l->attn_output_b->dim[1], g->low, NULL, g->residual,

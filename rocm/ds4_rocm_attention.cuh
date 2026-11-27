@@ -1,3 +1,6 @@
+// Packed-KV codec, shared with the host parity test.
+#include "../ds4_kv_pack.h"
+
 // DS4 ROCm attention kernels (prefill/decode, raw/mixed KV).
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -462,6 +465,29 @@ __global__ static void attention_prefill_pack_mixed_kv_kernel(
     uint32_t r = gid / head_dim;
     dst[gid] = r < n_tokens ? raw_kv[(uint64_t)r * head_dim + d]
                              : comp_kv[(uint64_t)(r - n_tokens) * head_dim + d];
+}
+
+/* Packed compressed ring: unpack each element while staging into the tile
+ * buffer, so every tile/GEMM kernel keeps reading plain FP32 rows. */
+__global__ static void attention_prefill_pack_mixed_kv_packed_kernel(
+        float *dst,
+        const float *raw_kv,
+        const uint8_t *comp_packed,
+        uint32_t n_tokens,
+        uint32_t n_comp,
+        uint32_t head_dim) {
+    uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t n = (uint64_t)(n_tokens + n_comp) * head_dim;
+    if (gid >= n) return;
+    const uint32_t d = (uint32_t)(gid % head_dim);
+    const uint32_t r = (uint32_t)(gid / head_dim);
+    if (r < n_tokens) {
+        dst[gid] = raw_kv[(uint64_t)r * head_dim + d];
+        return;
+    }
+    const uint8_t *row = comp_packed + (uint64_t)(r - n_tokens) *
+                         ds41_kv_packed_row_bytes(1, head_dim);
+    dst[gid] = ds41_kv_read_element_fp4(row, d);
 }
 
 __global__ static void attention_prefill_unpack_heads_kernel(

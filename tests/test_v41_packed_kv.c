@@ -129,6 +129,15 @@ static void check_row(const char *name, const float *src) {
     }
 
 
+    /* the scalar reader must agree with the bulk unpack, element for element */
+    for (uint32_t i = 0; i < WIDTH; i++) {
+        const float got = ds41_kv_read_element_fp4(packed, i);
+        uint32_t a, b;
+        memcpy(&a, &got, 4);
+        memcpy(&b, &roundtrip[i], 4);
+        if (a != b) fail("fp4 scalar read", name, i, got, roundtrip[i]);
+    }
+
     /* FP8 */
     memcpy(inplace, src, WIDTH * sizeof(float));
     ref_fp8_inplace(inplace, WIDTH);

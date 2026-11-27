@@ -237,6 +237,19 @@ DS41_KV_HD void ds41_kv_pack_fp8_row(const float *src, uint8_t *dst, uint32_t wi
     }
 }
 
+/* Decode one element of a packed FP4 row. Same expression as the row unpack,
+ * so a scalar reader and a bulk reader agree bit for bit. */
+DS41_KV_HD float ds41_kv_read_element_fp4(const uint8_t *row, uint32_t index) {
+    const uint32_t block = index / DS41_KV_FP4_BLOCK;
+    const uint8_t *base = row + (uint64_t)block * 9u;
+    const float scale = ds41_kv_e4m3_from_index(base[0]);
+    const uint8_t byte = base[1u + (index % DS41_KV_FP4_BLOCK) / 2u];
+    const uint8_t nibble = (uint8_t)((index & 1u) ? (byte >> 4) : (byte & 0x0f));
+    const float mag = ds41_kv_e2m1_value(nibble & 0x07);
+    const float sign = (nibble & 0x08) ? -1.0f : 1.0f;
+    return ds41_kv_bf16(sign * mag * scale);
+}
+
 DS41_KV_HD void ds41_kv_unpack_fp8_row(const uint8_t *src, float *dst, uint32_t width) {
     const uint32_t blocks = width / DS41_KV_FP8_BLOCK;
     for (uint32_t b = 0; b < blocks; b++) {

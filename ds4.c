@@ -41356,6 +41356,8 @@ static void ds41_graph_free(ds41_gpu_graph *g) {
     g->table[0].fd = g->table[1].fd = -1;
 }
 
+static bool ds41_packed_kv(void);
+
 static uint64_t ds41_graph_bytes(uint32_t ctx) {
     const ds41_gpu_graph shape = {.ctx = ctx,
         .prefill_cap = ds41_prefill_limit(ctx),
@@ -41368,8 +41370,11 @@ static uint64_t ds41_graph_bytes(uint32_t ctx) {
 #else
     const uint32_t view = 0;
 #endif
+    /* Packed comp rows are 288 B (72 floats) against 2048 B; the index ring
+     * stays F32. Admission has to see this or the memory win is unusable. */
+    const uint32_t comp_words = ds41_packed_kv() ? 72u : 512u;
     for (uint32_t i = 0; i < 4; i++)
-        floats += ((uint64_t)ctx / (i < 3 ? 2u : 1u) + 1u) * (512u + 128u + view) + 2u * 512u;
+        floats += ((uint64_t)ctx / (i < 3 ? 2u : 1u) + 1u) * (comp_words + 128u + view) + 2u * 512u;
     floats += (uint64_t)2 * 2 * DS4_N_EMBD * DS4_N_HC;
 #define DS41_COUNT(name, count) floats += (count);
     DS41_SCRATCH(DS41_COUNT)

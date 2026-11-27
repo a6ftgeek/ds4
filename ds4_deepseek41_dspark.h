@@ -68,9 +68,12 @@ static void ds41_dspark_free(ds41_dspark *d) {
     free(d);
 }
 
+/* dw == NULL allocates a weights-free verify session: only the window and
+ * verify buffers that the target-side verify/commit need, with no drafter
+ * tensors. DS4_NGRAM_DRAFT proposes with it. */
 static DS4_MAYBE_UNUSED ds41_dspark *ds41_dspark_alloc(const ds4_dspark_weights *dw) {
-    if (!dw || !dw->v41 || dw->n_stages != 3 || dw->block_size != DS41_DRAFT_ROWS ||
-        dw->missing_tensors || dw->invalid_tensors || dw->metadata_errors) return NULL;
+    if (dw && (!dw->v41 || dw->n_stages != 3 || dw->block_size != DS41_DRAFT_ROWS ||
+        dw->missing_tensors || dw->invalid_tensors || dw->metadata_errors)) return NULL;
     ds41_dspark *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->weights = dw;
@@ -94,9 +97,9 @@ static DS4_MAYBE_UNUSED ds41_dspark *ds41_dspark_alloc(const ds4_dspark_weights 
     DS41_DRAFT_A(main_kv, DS41_DRAFT_WINDOW * DS4_N_HEAD_DIM)
     DS41_DRAFT_A(logits, DS41_DRAFT_ROWS * DS4_N_VOCAB)
     DS41_DRAFT_A(tokens, DS41_DRAFT_ROWS)
-    DS41_DRAFT_A(markov_embed, dw->markov_rank)
+    DS41_DRAFT_A(markov_embed, dw ? dw->markov_rank : 1u)
     DS41_DRAFT_A(markov_logits, DS4_N_VOCAB)
-    DS41_DRAFT_A(confidence_input, DS4_N_EMBD + dw->markov_rank)
+    DS41_DRAFT_A(confidence_input, DS4_N_EMBD + (dw ? dw->markov_rank : 0u))
     DS41_DRAFT_A(confidence, 1)
     DS41_DRAFT_A(verify_residual, (DS41_VERIFY_ROWS + 1u) * DS4_N_HC * DS4_N_EMBD)
     DS41_DRAFT_A(verify_pre, (DS41_VERIFY_ROWS + 1u) * DS4_N_HC)
@@ -120,7 +123,8 @@ fail:
 
 static bool ds41_dspark_capture(ds41_dspark *d, uint32_t layer, uint32_t pos,
                                 const ds4_gpu_tensor *residual, uint32_t rows) {
-    if (!d) return true;
+    /* A weights-free session has no draft stages to capture into. */
+    if (!d || !d->weights) return true;
     d->rewind_end = 0;
     unsigned stage = 0;
     while (stage < 3 && d->weights->target_layers[stage] != layer) stage++;

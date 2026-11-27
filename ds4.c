@@ -44919,6 +44919,12 @@ static bool ds41_graph_short_prefill(ds41_gpu_graph *g, const ds4_model *m,
     return ok;
 }
 #include "ds4_deepseek41_dspark.h"
+
+/* Prompt-lookup (n-gram) drafter: DS4_NGRAM_DRAFT=1 allocates a weights-free
+ * verify session and proposes a few tokens from the recent history. */
+static bool ds41_ngram_enabled(void);
+static uint32_t ds41_ngram_propose(const ds4_session *s, int first_token,
+                                   int *tokens, uint32_t cap);
 #undef DS41_PREFILL_ROWS
 #undef DS41_PREFILL_ALIASES
 #undef DS41_PREFILL_STORAGE
@@ -65506,6 +65512,15 @@ int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
         return (int)e->dspark_weights.block_size;
     }
 #endif
+    /* The n-gram drafter proposes on the coordinator alone and verifies through
+     * the TP-aware block path (ds4_tp_send_verify / ds41_dspark_verify handle
+     * the ring), so it does not need the single-rank restriction the DSpark
+     * support-model path carries - that guard is what keeps every drafter idle
+     * on a TP run. */
+#ifndef DS4_NO_GPU
+    if (e && e->backend != DS4_BACKEND_CPU && ds41_ngram_enabled())
+        return e->mtp_draft_tokens > 1 ? e->mtp_draft_tokens : (int)DS41_DRAFT_ROWS;
+#endif
     return 0;
 }
 
@@ -76875,7 +76890,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->ds41_graph_ready = true;
         s->ds41_graph.quality = e->quality;
         if (e->dspark && e->dspark_weights.v41) {
-            s->ds41_graph.dspark = ds41_dspark_alloc(&e->dspark_weights);
+            s->ds41_graph.dspark = e->dspark_weights.v41 ?
+                ds41_dspark_alloc(&e->dspark_weights) :
+                (ds41_ngram_enabled() ? ds41_dspark_alloc(NULL) : NULL);
             if (!s->ds41_graph.dspark) {
                 ds41_graph_free(&s->ds41_graph);
                 free(s);
@@ -88840,6 +88857,42 @@ int ds4_test_ds41_verify_tokens(ds4_session *s, const int *tokens, int count,
     return 0;
 }
 #endif
+static bool ds41_ngram_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("DS4_NGRAM_DRAFT");
+        cached = (env && env[0] && env[0] != '0') ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+/* Match the last few tokens (ended by first_token) against the recent history
+ * and continue the earlier occurrence. Bounded to the last DS4_NGRAM_WINDOW
+ * tokens so the cost stays flat at 1M context. */
+#define DS4_NGRAM_WINDOW 4096
+static uint32_t ds41_ngram_propose(const ds4_session *s, int first_token,
+                                   int *tokens, uint32_t cap) {
+    const token_vec *tv = &s->checkpoint;
+    const int n = (int)tv->len;
+    tokens[0] = first_token;
+    if (!ds41_ngram_enabled() || n < 8 || cap < 2) return 1;
+    const int lo = n > DS4_NGRAM_WINDOW ? n - DS4_NGRAM_WINDOW : 0;
+    for (int len = 4; len >= 1; len--) {
+        const int qstart = n - (len - 1);
+        for (int j = n - len; j >= lo; j--) {
+            int k = 0;
+            while (k < len - 1 && tv->v[qstart + k] == tv->v[j + k]) k++;
+            if (k != len - 1) continue;
+            if (tv->v[j + len - 1] != first_token) continue;
+            uint32_t count = 1;
+            for (uint32_t m = 0; m + 1u < cap && j + len + (int)m < n; m++)
+                tokens[count++] = tv->v[j + len + (int)m];
+            if (count > 1) return count;
+        }
+    }
+    return 1;
+}
+
 static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int eos,
         bool ignore_eos, ds4_think_mode think_mode, float temperature, int top_k,
         float top_p, float min_p, uint64_t *rng, int *accepted, char *err, size_t errlen) {
@@ -88866,7 +88919,7 @@ static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int 
                 first_token, eos, g->pos, ds41_tp_batch_enabled(g) ? 1 : 0);
     /* Old session files contain target caches, not draft features. Warm the
      * window with ordinary decoding instead of inventing missing features. */
-    if (ready) for (uint32_t pos = g->pos > 128u ? g->pos - 128u : 0; pos < g->pos; pos++)
+    if (ready && d->weights) for (uint32_t pos = g->pos > 128u ? g->pos - 128u : 0; pos < g->pos; pos++)
         for (unsigned stage = 0; stage < 3; stage++)
             ready = ready && d->positions[stage][pos % 128u] == pos;
     if (!ready && getenv("DS4_DSPARK_READY_TRACE"))
@@ -88884,10 +88937,13 @@ static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int 
     }
     const bool exact = temperature > 0 && e->dspark_exact_sampling;
     const double started = now_sec();
-    if (!ds41_session_draft(s, first_token))
-        goto fail;
     int tokens[DS41_VERIFY_ROWS] = {first_token};
     uint32_t count = 1;
+    if (!d->weights) {
+        count = ds41_ngram_propose(s, first_token, tokens, (uint32_t)cap);
+    } else {
+    if (!ds41_session_draft(s, first_token))
+        goto fail;
     for (; count < (uint32_t)cap; count++) {
         const uint32_t row = count - 1u;
         float confidence;
@@ -88903,6 +88959,7 @@ static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int 
         } else tokens[count] = sample_argmax(qlogits, DS4_N_VOCAB);
         if (ignore_eos && ds4_token_is_stop_for_think_mode(e, tokens[count], think_mode)) break;
         if (tokens[count] == eos) { count++; break; }
+    }
     }
     if (count == 1) {
         if (stats) {

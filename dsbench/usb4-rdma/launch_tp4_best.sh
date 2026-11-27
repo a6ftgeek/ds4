@@ -75,8 +75,12 @@ vis=()
 if [ "$VISION" = 1 ]; then vis=(--vision "$VIS_MODEL"); fi
 
 spark=()
+# Speculation needs a draft length even when the DSpark weights are absent
+# (ds4_server.c takes the speculative branch only when
+# ds4_engine_mtp_draft_tokens() > 1). The n-gram drafter uses this.
+mtp=(--mtp-draft "${MTP_DRAFT:-4}")
 if [ "$DSPARK" = 1 ]; then
-    spark=(--dspark --mtp-model "$MTP_MODEL" --mtp-draft "${MTP_DRAFT:-4}")
+    spark=(--dspark --mtp-model "$MTP_MODEL")
     [ -n "$DSPARK_CONF" ] && spark+=(--dspark-confidence "$DSPARK_CONF")
     [ "$DSPARK_EXACT" = 1 ] && spark+=(--mtp-exact-sampling)
 fi
@@ -92,7 +96,7 @@ container() {  # container <rank> <binary> <extra args...>
     toolbox run -c vllm-gfx1151 -- env USB4_RING_QP_TIMEOUT="$QP_TIMEOUT" ${ENVV:-} \
         "$bin" -m "$MODEL" -c "$CTX" -n "$NTOK" --rocm \
         --tensor-parallel --transport usb4-rdma --tp-world-size 4 "${ring[@]}" \
-        --tp-cpu-core "$TP_CORE" "$@" ${vis[@]+"${vis[@]}"} ${spark[@]+"${spark[@]}"}
+        --tp-cpu-core "$TP_CORE" "$@" ${vis[@]+"${vis[@]}"} ${spark[@]+"${spark[@]}"} ${mtp[@]+"${mtp[@]}"}
 }
 
 worker_ok() {  # worker_ok <host>

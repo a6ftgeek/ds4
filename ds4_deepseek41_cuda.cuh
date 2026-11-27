@@ -595,7 +595,9 @@ extern "C" int ds4_gpu_dsv41_gather_kv(ds4_gpu_tensor *out, const ds4_gpu_tensor
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+#define DS41_KV_PACK_HOST_OPS 1
 #include "rocm/ds4_rocm_kv_pack.cuh"
+#undef DS41_KV_PACK_HOST_OPS
 #else
 /* Packed comp rows are a ROCm-only path; other backends keep F32 rows. */
 extern "C" int ds4_gpu_dsv41_kv_pack_rows(ds4_gpu_tensor *dst, uint64_t dst_row,

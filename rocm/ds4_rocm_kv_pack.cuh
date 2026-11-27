@@ -1,21 +1,19 @@
 // Packed-KV kernels and their host entry points for the ROCm path.
 //
-// Included from ds4_deepseek41_cuda.cuh (the shared CUDA/HIP header) inside the
-// HIP branch, after dsv41_has_floats/cuda_ok/cuda_decode_stream exist, so the
-// kernels and the host callers use one codec: the same inline functions the
-// parity test proves bit-exact.
+// ds4_deepseek41_cuda.cuh includes this file inside its HIP branch, after
+// dsv41_has_floats/cuda_ok/cuda_decode_stream exist, and defines
+// DS41_KV_PACK_HOST_OPS so the host wrappers are compiled there too. The device
+// smoke test includes the same file to compile the kernels alone.
 //
-// Row-parallel: one thread per row walks the row's blocks. Packing runs once per
-// produced KV row (prefill writes rows in batches, decode writes one), so the
-// serial walk inside a row costs far less than the launch and the ring gates it
-// sits beside. gather_unpack is the decode reader: it copies `count` selected
-// rows out of the packed ring into the FP32 staging buffer the attention kernel
-// already consumes.
+// One codec for GPU and host: the same inline functions the parity test proves
+// bit-exact. Row-parallel packing (one thread per row) runs once per produced KV
+// row, so the serial walk inside a row costs far less than the launch and the
+// ring gates beside it. gather_unpack is the decode reader.
 
 #ifndef DS4_ROCM_KV_PACK_CUH
 #define DS4_ROCM_KV_PACK_CUH
 
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 
 #include <hip/hip_runtime.h>
 
@@ -59,6 +57,10 @@ __global__ static void ds41_kv_gather_unpack_fp4_kernel(const uint8_t *packed,
                            dst + (uint64_t)r * width, width);
 }
 
+#endif  // HIP kernels
+
+#if defined(DS41_KV_PACK_HOST_OPS)
+
 // Pack `rows` quantized FP32 rows from `src` into `dst` starting at `dst_row`.
 // Returns 0 on any bounds or launch failure, like the rest of this TU.
 extern "C" int ds4_gpu_dsv41_kv_pack_rows(ds4_gpu_tensor *dst, uint64_t dst_row,
@@ -89,6 +91,6 @@ extern "C" int ds4_gpu_dsv41_gather_kv_packed(ds4_gpu_tensor *out, const ds4_gpu
     return cuda_ok(cudaGetLastError(), "V4.1 packed KV gather");
 }
 
-#endif  // __HIP_PLATFORM_AMD__
+#endif  // DS41_KV_PACK_HOST_OPS
 
 #endif  // DS4_ROCM_KV_PACK_CUH

@@ -54,6 +54,9 @@ static float rnd(void) {
 }
 
 int main(void) {
+#if defined(__HIPCC__)
+    (void)kg_kernel_refs;
+#endif
     const int rows = 8;
     const uint64_t row_bytes = ds41_kv_packed_row_bytes(1, WIDTH);
     static float host[rows * WIDTH];

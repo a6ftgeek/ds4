@@ -13462,6 +13462,14 @@ static void *decode_worker_main(void *arg) {
  * immediately continue to the real prompt.  The live graph therefore always
  * moves forward. */
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
+    if (getenv("DS4_SERVER_SPEC_TRACE")) {
+        static int entered;
+        if (entered < 2) {
+            entered++;
+            fprintf(stderr, "ds4-server: generate_job_inner ENTER batched=%d\n",
+                    s->batched_mode ? 1 : 0);
+        }
+    }
     char err[160];
     err[0] = '\0';
     const bool multimodal = j->req.image_count != 0;
@@ -14048,6 +14056,18 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
+        if (getenv("DS4_SERVER_SPEC_TRACE")) {
+            static int traced;
+            if (traced < 3) {
+                traced++;
+                fprintf(stderr, "ds4-server: spec gate batched=%d draft=%d disable=%d "
+                        "ngram_env=%d\n",
+                        s->batched_mode ? 1 : 0,
+                        ds4_engine_mtp_draft_tokens(s->engine),
+                        getenv("DS4_MTP_SPEC_DISABLE") != NULL,
+                        getenv("DS4_NGRAM_DRAFT") != NULL);
+            }
+        }
         if (!s->batched_mode &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)

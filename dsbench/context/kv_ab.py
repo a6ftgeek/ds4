@@ -57,6 +57,9 @@ def main():
         print("captured ->", path)
         return 0
     ref = json.load(open(path, encoding="utf-8"))
+    # The first request after a restart can differ by a token from the warm
+    # steady state; burn one request so the gate measures the model, not warm-up.
+    ask("Reply with the single word: ready.", max_tokens=8)
     now = {}
     for name, prompt in PROMPTS.items():
         now[name] = ask(prompt)

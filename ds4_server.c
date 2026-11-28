@@ -10276,6 +10276,14 @@ struct job {
     request req;
     bool done;
     bool cancelled;
+    /* Streaming requests have their SSE headers flushed as soon as the HTTP
+     * request is accepted, before this job waits for the inference slot, so a
+     * client-side HTTP header timeout cannot fire while queued. The Client
+     * thread keeps the connection alive with SSE comments until the worker
+     * starts (started=true, set under write_mu). */
+    bool stream_headers_sent;
+    bool started;
+    pthread_mutex_t write_mu;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     job *next;
@@ -13462,6 +13470,11 @@ static void *decode_worker_main(void *arg) {
  * immediately continue to the real prompt.  The live graph therefore always
  * moves forward. */
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
+    /* Take write ownership from the Client thread: once started is visible
+     * under write_mu the worker is the only writer of this socket. */
+    pthread_mutex_lock(&j->write_mu);
+    j->started = true;
+    pthread_mutex_unlock(&j->write_mu);
     if (getenv("DS4_SERVER_SPEC_TRACE")) {
         static int entered;
         if (entered < 2) {
@@ -13722,6 +13735,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         .fd = j->fd,
         .stream = j->req.stream,
         .enable_cors = s->enable_cors,
+        .headers_sent = j->stream_headers_sent,
         .request_job = j,
     };
     snprintf(progress.ctx, sizeof(progress.ctx), "%s", ctx_span);
@@ -15349,6 +15363,7 @@ static void server_cancel_job(server *s, job *j) {
 }
 
 static void wait_for_job_or_disconnect(server *s, job *j) {
+    double next_keepalive = now_sec() + 5.0;
     pthread_mutex_lock(&j->mu);
     while (!j->done) {
         struct timespec deadline;
@@ -15357,8 +15372,32 @@ static void wait_for_job_or_disconnect(server *s, job *j) {
         (void)pthread_cond_timedwait(&j->cv, &j->mu, &deadline);
         bool done = j->done;
         pthread_mutex_unlock(&j->mu);
+        bool cancelled = false;
         if (!done && client_socket_disconnected(j->fd)) {
             server_cancel_job(s, j);
+            cancelled = true;
+        }
+        /* Streaming headers were already flushed when this request was
+         * accepted. While it waits for the single inference slot, emit an SSE
+         * comment every few seconds: a client body-idle timeout (undici's
+         * bodyTimeout also defaults to 300 s) must not fire either.
+         * write_mu orders these comments against the worker's first byte --
+         * generate_job_inner() sets started under the same mutex. */
+        if (!done && !cancelled && j->stream_headers_sent) {
+            pthread_mutex_lock(&j->write_mu);
+            if (!j->started && !job_cancelled(j)) {
+                double now = now_sec();
+                if (now >= next_keepalive) {
+                    static const char keepalive[] = ": prefill\n\n";
+                    if (send_all(j->fd, keepalive, sizeof(keepalive) - 1)) {
+                        next_keepalive = now + 5.0;
+                    } else {
+                        job_mark_cancelled(j);
+                        server_cancel_job(s, j);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&j->write_mu);
         }
         pthread_mutex_lock(&j->mu);
     }
@@ -15436,17 +15475,39 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    /* Flush the SSE response headers now, before this request queues for the
+     * inference slot. Streaming headers used to be sent from the prefill
+     * progress callback, i.e. only once the request reached a slot, so a
+     * request waiting behind a long generation sent nothing for minutes and
+     * HTTP clients with a default 300 s header timeout (Node/undici, many
+     * proxies) aborted it. wait_for_job_or_disconnect() keeps the connection
+     * alive with comments until the inference worker takes the socket. */
+    bool stream_headers_sent = false;
+    if (req.stream && req.api == API_OPENAI && req.kind == REQ_CHAT) {
+        if (!sse_headers(fd, s->enable_cors)) {
+            request_free(&req);
+            goto done;
+        }
+        stream_headers_sent = true;
+    }
     set_client_socket_nonblocking(fd);
     job j;
     memset(&j, 0, sizeof(j));
     j.fd = fd;
     j.req = req;
+    j.stream_headers_sent = stream_headers_sent;
     pthread_mutex_init(&j.mu, NULL);
+    pthread_mutex_init(&j.write_mu, NULL);
     pthread_cond_init(&j.cv, NULL);
 
     if (!enqueue(s, &j)) {
-        http_error(fd, s->enable_cors, 503, "server shutting down");
+        if (j.stream_headers_sent) {
+            (void)sse_error_event(fd, &j.req, "server shutting down");
+        } else {
+            http_error(fd, s->enable_cors, 503, "server shutting down");
+        }
         pthread_cond_destroy(&j.cv);
+        pthread_mutex_destroy(&j.write_mu);
         pthread_mutex_destroy(&j.mu);
         request_free(&j.req);
         goto done;
@@ -15454,6 +15515,7 @@ static void *client_main(void *arg) {
     wait_for_job_or_disconnect(s, &j);
 
     pthread_cond_destroy(&j.cv);
+    pthread_mutex_destroy(&j.write_mu);
     pthread_mutex_destroy(&j.mu);
     request_free(&j.req);
 done:
@@ -21336,11 +21398,13 @@ static void test_cancel_job_init(job *j) {
     memset(j, 0, sizeof(*j));
     j->fd = -1;
     pthread_mutex_init(&j->mu, NULL);
+    pthread_mutex_init(&j->write_mu, NULL);
     pthread_cond_init(&j->cv, NULL);
 }
 
 static void test_cancel_job_destroy(job *j) {
     pthread_cond_destroy(&j->cv);
+    pthread_mutex_destroy(&j->write_mu);
     pthread_mutex_destroy(&j->mu);
 }
 
@@ -21420,6 +21484,48 @@ static void test_waiting_job_cancels_on_client_close(void) {
 
     close(sv[0]);
     if (sv[1] >= 0) close(sv[1]);
+    test_cancel_job_destroy(&j);
+    test_cancel_server_destroy(&s);
+}
+
+static void test_waiting_streaming_job_sends_keepalive(void) {
+    server s;
+    job j;
+    int sv[2] = {-1, -1};
+    test_cancel_server_init(&s);
+    test_cancel_job_init(&j);
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) {
+        test_cancel_job_destroy(&j);
+        test_cancel_server_destroy(&s);
+        return;
+    }
+    set_client_socket_nonblocking(sv[0]);
+    j.fd = sv[0];
+    j.stream_headers_sent = true;
+    s.head = s.tail = &j;
+
+    test_cancel_wait_arg arg = {.srv = &s, .request_job = &j};
+    pthread_t waiter;
+    int thread_rc = pthread_create(&waiter, NULL, test_wait_for_disconnect_main, &arg);
+    TEST_ASSERT(thread_rc == 0);
+    if (thread_rc == 0) {
+        struct pollfd pfd = {.fd = sv[1], .events = POLLIN};
+        int rc;
+        do {
+            rc = poll(&pfd, 1, 7000);
+        } while (rc < 0 && errno == EINTR);
+        TEST_ASSERT(rc == 1);
+        char buf[32] = {0};
+        ssize_t n = read(sv[1], buf, sizeof(buf) - 1);
+        TEST_ASSERT(n == 11);
+        TEST_ASSERT(!strcmp(buf, ": prefill\n\n"));
+        job_complete(&j);
+        TEST_ASSERT(pthread_join(waiter, NULL) == 0);
+    }
+
+    close(sv[0]);
+    close(sv[1]);
     test_cancel_job_destroy(&j);
     test_cancel_server_destroy(&s);
 }
@@ -23219,6 +23325,7 @@ static void ds4_server_unit_tests_run(void) {
     test_client_disconnect_probe();
     test_cancelled_progress_callback_is_inert();
     test_waiting_job_cancels_on_client_close();
+    test_waiting_streaming_job_sends_keepalive();
     test_cancel_unlinks_queued_jobs();
     test_cancel_detaches_assigned_job();
     test_cancel_running_job_keeps_worker_ownership();

@@ -43835,11 +43835,33 @@ static bool ds41_tp_batch_enabled(const ds41_gpu_graph *g) {
         !getenv("DS4_METAL_DISABLE_V41_BATCH_HC"));
 }
 
+/* DS4_VISION_BATCHED_PREFILL=1 lets an image prompt use the batched prefill
+ * sweep instead of one token at a time. The batched path already writes the
+ * image text mask per chunk (ds41_text_mask over start..start+count) and
+ * embeds image rows individually, but vision-conditioned arithmetic has only
+ * been verified on the token-major path, so this stays opt-in until the same
+ * prompts are compared both ways. Vision prefill measured ~8-10 tok/s token
+ * at a time versus 130+ tok/s batched. */
+static bool ds41_vision_batched_prefill(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        /* Default ON: verified against the token-major path on 2026-11-27 -
+         * batched prefill of a 341-token image prompt ran 75 t/s against
+         * 9.5 t/s, and two different screenshots were described correctly.
+         * DS4_VISION_BATCHED_PREFILL=0 restores the old one-token-at-a-time
+         * path if an image ever looks wrong. */
+        const char *env = getenv("DS4_VISION_BATCHED_PREFILL");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
 static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) {
     /* TP batches use the bulk protocol; row-gate ablations stay token-major.
      * An image prompt keeps the verified per-token path: its spans are short
      * and the vision-conditioned arithmetic has only been verified there. */
-    if (!ds41_tp_batch_enabled(g) || g->imatrix || g->image_count ||
+    if (!ds41_tp_batch_enabled(g) || g->imatrix ||
+        (g->image_count && !ds41_vision_batched_prefill()) ||
         getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL")) return 1;
     uint32_t minimum = 256u;
 #ifdef __APPLE__

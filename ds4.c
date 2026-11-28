@@ -26,6 +26,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "ds4_kv_pack.h"
+
+/* Declared early: the verify block reads this before the Phase 2 helpers below. */
+static bool ds41_verify_attn_gate(void);
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
@@ -44674,9 +44677,15 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
     uint32_t il = 0;
     DS41_VT_END(vt_setup);
     if (ok && verify_fast_window) {
-        uint32_t gates = 1;
+        /* Both gates per layer: slot0=0 and step=1 covers attention-then-FFN in
+         * compute order, and ds41_sum_partial_batch already addresses each gate
+         * as il*GATES_PER_LAYER + gate, which is the slot the window expects. */
+        const bool both_gates = ds41_verify_attn_gate();
+        const uint32_t want = both_gates ? 2u : 1u;
+        uint32_t gates = want;
         verify_window_open = ds4_tp_batch_block_begin_slots(g_tp_block_ctx, rows,
-            DS4_N_LAYER, DS4_TP_GATE_FFN, DS4_TP_GATES_PER_LAYER, &gates) && gates == 1;
+            DS4_N_LAYER, both_gates ? 0u : DS4_TP_GATE_FFN,
+            both_gates ? 1u : DS4_TP_GATES_PER_LAYER, &gates) && gates == want;
         if (!verify_window_open)
             fprintf(stderr, "ds4: verify fast batch window unavailable; using the barrier gate\n");
     }
@@ -44724,15 +44733,36 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
              * stays opt-in until the transport can carry a multi-row payload
              * on the fast row path. */
             const bool batch_ffn = verify_ffn_batch;
+            const bool batch_attn = ds41_verify_attn_gate() && verify_window_open;
             const uint32_t ffn_slot = il * DS4_TP_GATES_PER_LAYER + DS4_TP_GATE_FFN;
             const bool stage = batch_ffn && g->tp_out && !ds41_tp_slab_off();
+            if (batch_attn) {
+                /* Attention stays per-row (bit-identical compute); only its
+                 * all-reduce is deferred, so the gate below exchanges every
+                 * row's partial once. */
+                for (int i = 0; ok && i < count; i++) {
+                    ds41_gpu_graph row = *graphs[i];
+                    row.pos = positions[i];
+                    row.defer_attn_gate = true;
+#define DS41_VROW_A(name, width) row.name = g->rows_view[i].name;
+                    DS41_PREFILL_ROWS(DS41_VROW_A)
+#undef DS41_VROW_A
+                    ok = ds41_graph_before_attention(&row, model, &weights->layer[il], il) &&
+                         ds41_attention(&row, model, &weights->layer[il], il, false);
+                }
+                if (ok)
+                    ok = ds41_sum_partial_batch(g, active.block, il, DS4_TP_GATE_ATTN, rows) &&
+                         ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, rows, DS4_V41_BF16) &&
+                         ds41_after_attention_batch(&active, model, &weights->layer[il], rows, false);
+            }
             for (int i = 0; ok && i < count; i++) {
                 ds41_gpu_graph row = *graphs[i];
                 row.pos = positions[i];
 #define DS41_VROW(name, width) row.name = g->rows_view[i].name;
                 DS41_PREFILL_ROWS(DS41_VROW)
 #undef DS41_VROW
-                ok = ds41_graph_before_moe(&row, model, &weights->layer[il], il);
+                ok = batch_attn ? true :
+                     ds41_graph_before_moe(&row, model, &weights->layer[il], il);
                 if (ok && batch_ffn)
                     ok = ds41_moe_partial(&row, model, &weights->layer[il], il,
                                           (uint32_t)tokens[i], true) &&
@@ -44937,6 +44967,7 @@ static bool ds41_graph_short_prefill(ds41_gpu_graph *g, const ds4_model *m,
 
 /* Prompt-lookup (n-gram) drafter: DS4_NGRAM_DRAFT=1 allocates a weights-free
  * verify session and proposes a few tokens from the recent history. */
+static bool ds41_verify_attn_gate(void);
 static bool ds41_ngram_enabled(void);
 static uint32_t ds41_ngram_propose(const ds4_session *s, int first_token,
                                    int *tokens, uint32_t cap);
@@ -88873,6 +88904,18 @@ int ds4_test_ds41_verify_tokens(ds4_session *s, const int *tokens, int count,
     return 0;
 }
 #endif
+/* DS4_VERIFY_BATCH_ATTN_GATE: batch the attention-output all-reduce over the
+ * verify block as well as the FFN one (Phase 2). Requires the fast block
+ * window. */
+static bool ds41_verify_attn_gate(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("DS4_VERIFY_BATCH_ATTN_GATE");
+        cached = (env && env[0] && env[0] != '0') ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 static bool ds41_ngram_enabled(void) {
     static int cached = -1;
     if (cached < 0) {

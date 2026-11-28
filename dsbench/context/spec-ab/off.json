@@ -1,0 +1,27 @@
+{
+  "free-form": {
+    "tokens": 57,
+    "seconds": 5.38,
+    "decode_tps": 10.59
+  },
+  "code-repeat": {
+    "tokens": 160,
+    "seconds": 17.17,
+    "decode_tps": 9.32
+  },
+  "quote-repeat": {
+    "tokens": 160,
+    "seconds": 15.09,
+    "decode_tps": 10.6
+  },
+  "_accept": {
+    "cycles": 0,
+    "proposed": 0,
+    "accepted": 0,
+    "accept_rate": 0.0,
+    "verify_ms_mean": 0.0
+  },
+  "_env": "",
+  "_label": "off",
+  "_nrestarts": "0"
+}

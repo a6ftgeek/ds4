@@ -1,0 +1,27 @@
+{
+  "free-form": {
+    "tokens": 61,
+    "seconds": 15.17,
+    "decode_tps": 4.02
+  },
+  "code-repeat": {
+    "tokens": 160,
+    "seconds": 27.6,
+    "decode_tps": 5.8
+  },
+  "quote-repeat": {
+    "tokens": 160,
+    "seconds": 24.22,
+    "decode_tps": 6.61
+  },
+  "_accept": {
+    "cycles": 0,
+    "proposed": 0,
+    "accepted": 0,
+    "accept_rate": 0.0,
+    "verify_ms_mean": 0.0
+  },
+  "_env": "DS4_NGRAM_DRAFT=1 DS4_VERIFY_BATCH_FFN_GATE=1",
+  "_label": "ffn-gate",
+  "_nrestarts": "0"
+}

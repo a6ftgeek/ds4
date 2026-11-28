@@ -1,0 +1,27 @@
+{
+  "free-form": {
+    "tokens": 57,
+    "seconds": 5.36,
+    "decode_tps": 10.64
+  },
+  "code-repeat": {
+    "tokens": 160,
+    "seconds": 18.48,
+    "decode_tps": 8.66
+  },
+  "quote-repeat": {
+    "tokens": 160,
+    "seconds": 16.32,
+    "decode_tps": 9.8
+  },
+  "_accept": {
+    "cycles": 0,
+    "proposed": 0,
+    "accepted": 0,
+    "accept_rate": 0.0,
+    "verify_ms_mean": 0.0
+  },
+  "_env": "DS4_ROCM_PACKED_KV=1",
+  "_label": "packed",
+  "_nrestarts": "0"
+}

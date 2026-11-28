@@ -2281,6 +2281,10 @@ static int tp_rdma_block_post_layer(ds4_tp *tp, uint32_t layer) {
 
 static int tp_rdma_block_gate_exchange(ds4_tp *tp, uint32_t slot, uint32_t rows) {
     ds4_tp_rdma *r = &tp->rdma;
+    if (getenv("DS4_TP_BLOCK_PATH_TRACE")) {
+        static int n;
+        if (n < 4) { n++; fprintf(stderr, "ds4-tp: BLOCK path slot=%u rows=%u\n", slot, rows); }
+    }
     /* `slot` is the gate's slab slot (what the GPU layer passes); the block's
      * ordinal follows from it, so a block can cover every second slot while
      * the per-gate ordering rule stays the same. */
@@ -2622,6 +2626,10 @@ static int tp_rdma_big_gate_exchange(ds4_tp *tp,
                                      void *in,
                                      uint64_t bytes) {
     ds4_tp_rdma *r = &tp->rdma;
+    if (getenv("DS4_TP_BLOCK_PATH_TRACE")) {
+        static int n;
+        if (n < 4) { n++; fprintf(stderr, "ds4-tp: BULK path bytes=%llu\n", (unsigned long long)bytes); }
+    }
     if (!tp_rdma_big_gate_capable(tp) || r->recv_window_active) {
         fprintf(stderr, "ds4-tp: big gate unavailable or decode window still active\n");
         return 0;
@@ -3509,6 +3517,20 @@ int ds4_tp_batch_block_end(ds4_tp *tp) {
 int ds4_tp_batch_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t rows,
                                uint64_t seq) {
     if (!tp || ds4_tp_failed(tp)) return 0;
+    if (getenv("DS4_TP_BATCH_PATH_TRACE")) {
+        static int n;
+        if (n < 3) {
+            const uint64_t stage_bytes = (uint64_t)DS4_TP_RDMA_BULK_SLOTS * DS4_TP_RDMA_MAX_MSG;
+            const uint64_t region = (uint64_t)tp->n_layer * DS4_TP_BATCH_MAX_ROWS * tp->vec_bytes;
+            n++;
+            fprintf(stderr, "ds4-tp: BATCHGATE rdma_active=%d block_active=%d qp=%d mr=%d "
+                    "stage=%llu region=%llu capable=%d rows=%u\n",
+                    tp->rdma_active ? 1 : 0, tp->rdma.block_active ? 1 : 0,
+                    tp->rdma.qp ? 1 : 0, tp->rdma.mr ? 1 : 0,
+                    (unsigned long long)stage_bytes, (unsigned long long)region,
+                    tp_rdma_big_gate_capable(tp) ? 1 : 0, rows);
+        }
+    }
     if (tp->data_fd < 0 || rows == 0 || rows > DS4_TP_BATCH_MAX_ROWS ||
         layer >= tp->n_layer * DS4_TP_BATCH_GATES_PER_LAYER) return 0;
     const double t_whole = tp->xchg_stats ? tp_now_sec() : 0.0;

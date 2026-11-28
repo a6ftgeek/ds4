@@ -1,0 +1,27 @@
+{
+  "free-form": {
+    "tokens": 94,
+    "seconds": 26.65,
+    "decode_tps": 3.53
+  },
+  "code-repeat": {
+    "tokens": 160,
+    "seconds": 51.26,
+    "decode_tps": 3.12
+  },
+  "quote-repeat": {
+    "tokens": 136,
+    "seconds": 33.01,
+    "decode_tps": 4.12
+  },
+  "_accept": {
+    "cycles": 28,
+    "proposed": 137,
+    "accepted": 88,
+    "accept_rate": 0.642,
+    "verify_ms_mean": 2928.8
+  },
+  "_env": "DS4_NGRAM_DRAFT=1 DS4_VERIFY_BATCH_FFN_GATE=1 DS4_VERIFY_BATCH_ATTN_GATE=1 DS4_DSPARK_SPEC_LOG=1 DS4_TP_BLOCK_PATH_TRACE=1",
+  "_label": "path-trace",
+  "_nrestarts": "0"
+}

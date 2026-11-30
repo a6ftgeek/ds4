@@ -26,6 +26,11 @@
  *   RING_TB_IGNORE=dev[,dev]   skip devices (used by the no-device self-test)
  *   RING_TB_UID_MAP=path       "<unique_id> <name>" fallback when device_name
  *                              is empty
+ *   USB4_RDMA_RING_QP_PAIRS=1|2  independent QP pairs per ring direction
+ *                              (default 1; must match on all ranks)
+ *   USB4_RDMA_RING_TIMING=1    print per-collective phase averages every 200
+ *                              calls (staging / post+completion / marker /
+ *                              reduce) to stderr
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -79,11 +84,42 @@ static int usb4_ring_qp_ack_timeout(void) {
     return 8;
 }
 
+/* Number of independent QP pairs per ring direction. 1 is the historical
+ * single-chain transport; 2 splits every collective into two equal slices and
+ * drives both chains step-for-step. Must be identical on every rank (checked in
+ * the handshake). USB4_RDMA_RING_QP_PAIRS=2 enables it. */
+static int usb4_ring_qp_pairs(void) {
+    const char *v = getenv("USB4_RDMA_RING_QP_PAIRS");
+    if (v && v[0]) {
+        char *end = NULL;
+        long n = strtol(v, &end, 10);
+        if (end != v && *end == '\0' && n >= 1 && n <= 2) return (int)n;
+    }
+    return 1;
+}
+
+static int usb4_ring_timing_on(void) {
+    const char *v = getenv("USB4_RDMA_RING_TIMING");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+/* Optional diagnostic: with 2 lanes, run the two independent chains one after
+ * the other instead of posting both before either marker wait. The concurrent
+ * form is the intended one; the serial form is the control for separating a
+ * concurrency cost from a per-QP cost. */
+static int usb4_ring_serial_lanes(void) {
+    const char *v = getenv("USB4_RDMA_RING_LANES_SERIAL");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+/* One TCP handshake carries both lanes' information. `lanes` must agree on
+ * both ends; the receiver refuses a mismatch rather than half-working. */
 struct peerinfo {
-    uint32_t qpn;
+    uint32_t qpn[2];
     uint32_t rkey;
-    uint64_t addr;
+    uint64_t addr[2];
     uint8_t gid[16];
+    uint32_t lanes;
 };
 
 struct usb4_rdma_ring {
@@ -101,8 +137,15 @@ struct usb4_rdma_ring {
 
     struct ibv_context *rc, *lc;
     struct ibv_pd *rpd, *lpd;
-    struct ibv_cq *ocq, *icq;
-    struct ibv_qp *out, *in;
+    /* lanes: 1 (default) or 2 independent QP pairs per direction. Each lane
+     * owns one out-QP on the right HCA, one in-QP on the left HCA, one CQ per
+     * side, its own sbuf rows and its own rbuf slot bank. The ring collective
+     * splits the payload into `lanes` equal slices and drives both chains
+     * step-for-step, posting both before waiting on either marker. */
+    int lanes;
+    int serial_lanes;
+    struct ibv_cq *ocq[2], *icq[2];
+    struct ibv_qp *out[2], *in[2];
     struct ibv_mr *smr, *rmr;
 
     char *sbuf, *rbuf;
@@ -116,13 +159,20 @@ struct usb4_rdma_ring {
     enum ibv_mtu mtu;
 
     struct peerinfo right_in, left_out;
-    uint64_t seq;           /* strictly monotonic across every ring step */
+    uint64_t seq[2];        /* strictly monotonic per lane */
 
     int lfd, send_fd, acc_fd;
 
     cpu_set_t saved_affinity;
     int have_saved_affinity;
     int pinned_core;
+
+    /* Optional per-collective timing (USB4_RDMA_RING_TIMING=1): averages of
+     * the staging, local-completion (post), remote-marker and reduce phases,
+     * printed every TIMING_REPORT_EVERY calls so a serving log can be read. */
+    int timing;
+    uint64_t t_calls;
+    double t_total_us, t_stage_us, t_post_us, t_marker_us, t_reduce_us;
 };
 
 /* ------------------------------------------------------------------ */
@@ -807,9 +857,12 @@ static int wait_marker(char *slot, size_t marker_off, uint64_t seq, const char *
     }
 }
 
-/* One logical message = payload + gap + 8-byte marker at marker_off. */
-static int post_write(struct usb4_rdma_ring *r, uint64_t remote_addr, uint32_t rkey,
-                      char *src, size_t total, uint64_t seq) {
+/* One logical message = payload + gap + 8-byte marker at marker_off.
+ * Split into post + reap so a two-lane call can post both chains before it
+ * waits on either one; the single-lane path is identical to the old
+ * post_write(), which posted and then waited on the CQ inline. */
+static int post_write_async(struct usb4_rdma_ring *r, int lane, uint64_t remote_addr,
+                            uint32_t rkey, char *src, size_t total, uint64_t seq) {
     size_t off = 0;
     while (off < total) {
         size_t n = total - off;
@@ -823,13 +876,34 @@ static int post_write(struct usb4_rdma_ring *r, uint64_t remote_addr, uint32_t r
         }, *bad = NULL;
         wr.wr.rdma.remote_addr = remote_addr + off;
         wr.wr.rdma.rkey = rkey;
-        if (ibv_post_send(r->out, &wr, &bad) != 0) {
-            rerr(r->rank, "ibv_post_send failed at offset %zu\n", off);
+        if (ibv_post_send(r->out[lane], &wr, &bad) != 0) {
+            rerr(r->rank, "ibv_post_send failed at offset %zu (lane %d)\n", off, lane);
             return USB4_RDMA_RING_ERR_SYS;
         }
         off += n;
     }
-    return wait_cq(r->ocq, "rdma_write");
+    return USB4_RDMA_RING_OK;
+}
+
+/* Drain one completion per lane. Called after all lanes have been posted so
+ * the two transfers overlap on the link. */
+static int reap_lanes(struct usb4_rdma_ring *r, int lanes) {
+    for (int l = 0; l < lanes; l++) {
+        int st = wait_cq(r->ocq[l], "rdma_write");
+        if (st != USB4_RDMA_RING_OK) return st;
+    }
+    return USB4_RDMA_RING_OK;
+}
+
+static void timing_report(struct usb4_rdma_ring *r) {
+    if (!r->timing || r->t_calls == 0 || (r->t_calls % 200) != 0) return;
+    double n = (double)r->t_calls;
+    fprintf(stderr,
+            "[usb4_rdma_ring] timing rank=%d lanes=%d calls=%llu "
+            "total=%.1fus stage=%.1fus post=%.1fus marker=%.1fus reduce=%.1fus\n",
+            r->rank, r->lanes, (unsigned long long)r->t_calls,
+            r->t_total_us / n, r->t_stage_us / n, r->t_post_us / n,
+            r->t_marker_us / n, r->t_reduce_us / n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -838,10 +912,12 @@ static int post_write(struct usb4_rdma_ring *r, uint64_t remote_addr, uint32_t r
 
 static void ring_free(struct usb4_rdma_ring *r) {
     if (!r) return;
-    if (r->out) ibv_destroy_qp(r->out);
-    if (r->in) ibv_destroy_qp(r->in);
-    if (r->ocq) ibv_destroy_cq(r->ocq);
-    if (r->icq) ibv_destroy_cq(r->icq);
+    for (int l = 0; l < 2; l++) {
+        if (r->out[l]) ibv_destroy_qp(r->out[l]);
+        if (r->in[l]) ibv_destroy_qp(r->in[l]);
+        if (r->ocq[l]) ibv_destroy_cq(r->ocq[l]);
+        if (r->icq[l]) ibv_destroy_cq(r->icq[l]);
+    }
     if (r->smr) ibv_dereg_mr(r->smr);
     if (r->rmr) ibv_dereg_mr(r->rmr);
     /* At world=2 both roles resolve to the same HCA, so the context and PD are
@@ -963,7 +1039,14 @@ int usb4_rdma_ring_init(struct usb4_rdma_ring **ring_out,
     if (p->rank < 0 || p->rank >= p->world) return USB4_RDMA_RING_ERR_INVAL;
     if (p->port <= 0 || p->port > 65000) return USB4_RDMA_RING_ERR_INVAL;
 
+    int lanes = usb4_ring_qp_pairs();
     size_t chunk_req = p->chunk_bytes ? p->chunk_bytes : USB4_RDMA_RING_DEFAULT_CHUNK_BYTES;
+    /* Two lanes double the buffer footprint (a send region and a slot bank per
+     * lane). The driver refuses an ibv_reg_mr above a few MiB, and ds4 asks for
+     * a 512 KiB chunk, so halving the per-lane chunk keeps the total region the
+     * same as the proven one-lane configuration. Pass boundaries are unchanged:
+     * lanes * world * chunk_lane == world * chunk_req. */
+    if (lanes > 1) chunk_req /= (size_t)lanes;
     size_t chunk = chunk_req & ~(size_t)7;            /* marker needs 8-byte alignment */
     if (chunk < 8) return USB4_RDMA_RING_ERR_INVAL;
     if (chunk > (SIZE_MAX - MARKER_SZ) / (USB4_RDMA_RING_MAX_WORLD + NSLOT))
@@ -1094,8 +1177,14 @@ int usb4_rdma_ring_init(struct usb4_rdma_ring **ring_out,
     r->mtu = pattr.active_mtu;
     if (r->mtu < IBV_MTU_256 || r->mtu > IBV_MTU_4096) r->mtu = IBV_MTU_4096;
 
-    r->sbuf_sz = r->stride * (size_t)r->world;
-    r->rbuf_sz = r->stride * NSLOT;
+    r->lanes = lanes;
+    r->timing = usb4_ring_timing_on();
+    r->serial_lanes = usb4_ring_serial_lanes();
+    rlog(r->rank, r->verbose, "lanes=%d timing=%d serial=%d\n",
+         r->lanes, r->timing, r->serial_lanes);
+
+    r->sbuf_sz = r->stride * (size_t)r->world * (size_t)r->lanes;
+    r->rbuf_sz = r->stride * NSLOT * (size_t)r->lanes;
     if (posix_memalign((void **)&r->sbuf, 4096, r->sbuf_sz) != 0 ||
         posix_memalign((void **)&r->rbuf, 4096, r->rbuf_sz) != 0) {
         rerr(r->rank, "posix_memalign failed (sbuf=%zu rbuf=%zu)\n", r->sbuf_sz, r->rbuf_sz);
@@ -1131,63 +1220,71 @@ int usb4_rdma_ring_init(struct usb4_rdma_ring **ring_out,
          "devices: right=%s (gid idx %d) left=%s (gid idx %d) chunk=%zu\n",
          r->right_dev, r->right_gid_index, r->left_dev, r->left_gid_index, r->chunk_bytes);
 
-    /* ---------- QPs ---------- */
-    struct ibv_qp_init_attr oa;
-    memset(&oa, 0, sizeof oa);
-    oa.cap.max_send_wr = 128;
-    oa.cap.max_recv_wr = 8;
-    oa.cap.max_send_sge = 1;
-    oa.cap.max_recv_sge = 1;
-    oa.qp_type = IBV_QPT_RC;
-    oa.send_cq = ibv_create_cq(r->rc, 256, NULL, NULL, 0);
-    if (!oa.send_cq) {
-        rerr(r->rank, "ibv_create_cq(right) failed\n");
-        ring_free(r);
-        return USB4_RDMA_RING_ERR_SYS;
-    }
-    oa.recv_cq = oa.send_cq;
-    r->ocq = oa.send_cq;
-    r->out = ibv_create_qp(r->rpd, &oa);
-    if (!r->out) {
-        rerr(r->rank, "ibv_create_qp(out) failed\n");
-        ring_free(r);
-        return USB4_RDMA_RING_ERR_SYS;
-    }
+    /* ---------- QPs (r->lanes independent pairs) ---------- */
+    for (int l = 0; l < r->lanes; l++) {
+        struct ibv_qp_init_attr oa;
+        memset(&oa, 0, sizeof oa);
+        oa.cap.max_send_wr = 128;
+        oa.cap.max_recv_wr = 8;
+        oa.cap.max_send_sge = 1;
+        oa.cap.max_recv_sge = 1;
+        oa.qp_type = IBV_QPT_RC;
+        oa.send_cq = ibv_create_cq(r->rc, 256, NULL, NULL, 0);
+        if (!oa.send_cq) {
+            rerr(r->rank, "ibv_create_cq(right, lane %d) failed\n", l);
+            ring_free(r);
+            return USB4_RDMA_RING_ERR_SYS;
+        }
+        oa.recv_cq = oa.send_cq;
+        r->ocq[l] = oa.send_cq;
+        r->out[l] = ibv_create_qp(r->rpd, &oa);
+        if (!r->out[l]) {
+            rerr(r->rank, "ibv_create_qp(out, lane %d) failed\n", l);
+            ring_free(r);
+            return USB4_RDMA_RING_ERR_SYS;
+        }
 
-    struct ibv_qp_init_attr ia;
-    memset(&ia, 0, sizeof ia);
-    ia.cap.max_send_wr = 8;
-    ia.cap.max_recv_wr = 8;
-    ia.cap.max_send_sge = 1;
-    ia.cap.max_recv_sge = 1;
-    ia.qp_type = IBV_QPT_RC;
-    ia.send_cq = ibv_create_cq(r->lc, 32, NULL, NULL, 0);
-    if (!ia.send_cq) {
-        rerr(r->rank, "ibv_create_cq(left) failed\n");
-        ring_free(r);
-        return USB4_RDMA_RING_ERR_SYS;
-    }
-    ia.recv_cq = ia.send_cq;
-    r->icq = ia.send_cq;
-    r->in = ibv_create_qp(r->lpd, &ia);
-    if (!r->in) {
-        rerr(r->rank, "ibv_create_qp(in) failed\n");
-        ring_free(r);
-        return USB4_RDMA_RING_ERR_SYS;
+        struct ibv_qp_init_attr ia;
+        memset(&ia, 0, sizeof ia);
+        ia.cap.max_send_wr = 8;
+        ia.cap.max_recv_wr = 8;
+        ia.cap.max_send_sge = 1;
+        ia.cap.max_recv_sge = 1;
+        ia.qp_type = IBV_QPT_RC;
+        ia.send_cq = ibv_create_cq(r->lc, 32, NULL, NULL, 0);
+        if (!ia.send_cq) {
+            rerr(r->rank, "ibv_create_cq(left, lane %d) failed\n", l);
+            ring_free(r);
+            return USB4_RDMA_RING_ERR_SYS;
+        }
+        ia.recv_cq = ia.send_cq;
+        r->icq[l] = ia.send_cq;
+        r->in[l] = ibv_create_qp(r->lpd, &ia);
+        if (!r->in[l]) {
+            rerr(r->rank, "ibv_create_qp(in, lane %d) failed\n", l);
+            ring_free(r);
+            return USB4_RDMA_RING_ERR_SYS;
+        }
     }
 
     struct peerinfo mine;
     memset(&mine, 0, sizeof mine);
-    mine.qpn = r->in->qp_num;
     mine.rkey = r->rmr->rkey;
-    mine.addr = (uintptr_t)r->rbuf;
+    mine.lanes = (uint32_t)r->lanes;
+    for (int l = 0; l < r->lanes; l++) {
+        mine.qpn[l] = r->in[l]->qp_num;
+        mine.addr[l] = (uintptr_t)(r->rbuf + (size_t)l * NSLOT * r->stride);
+    }
     memcpy(mine.gid, r->left_gid.raw, 16);
 
     struct peerinfo out_side;
     memset(&out_side, 0, sizeof out_side);
-    out_side.qpn = r->out->qp_num;
     out_side.rkey = r->smr->rkey;
-    out_side.addr = (uintptr_t)r->sbuf;
+    out_side.lanes = (uint32_t)r->lanes;
+    for (int l = 0; l < r->lanes; l++) {
+        out_side.qpn[l] = r->out[l]->qp_num;
+        out_side.addr[l] = (uintptr_t)(r->sbuf + (size_t)l * r->world * r->stride);
+    }
     memcpy(out_side.gid, r->right_gid.raw, 16);
 
     /* ---------- out-of-band handshake ---------- */
@@ -1239,40 +1336,52 @@ int usb4_rdma_ring_init(struct usb4_rdma_ring **ring_out,
         return USB4_RDMA_RING_ERR_SYS;
     }
     rlog(r->rank, r->verbose,
-         "handshake: right in qpn=%u rkey=0x%x addr=0x%lx | left out qpn=%u\n",
-         r->right_in.qpn, r->right_in.rkey,
-         (unsigned long)r->right_in.addr, r->left_out.qpn);
+         "handshake: right in qpn=%u rkey=0x%x addr=0x%lx | left out qpn=%u | lanes=%u/%u\n",
+         r->right_in.qpn[0], r->right_in.rkey,
+         (unsigned long)r->right_in.addr[0], r->left_out.qpn[0],
+         r->right_in.lanes, r->left_out.lanes);
+
+    if (r->right_in.lanes != (uint32_t)r->lanes ||
+        r->left_out.lanes != (uint32_t)r->lanes) {
+        rerr(r->rank, "QP-pair mismatch: ours=%d right=%u left=%u "
+                      "(set USB4_RDMA_RING_QP_PAIRS identically on all ranks)\n",
+             r->lanes, r->right_in.lanes, r->left_out.lanes);
+        ring_free(r);
+        return USB4_RDMA_RING_ERR_INVAL;
+    }
 
     if (!gid_is_ipv4_mapped(r->right_in.gid) || !gid_is_ipv4_mapped(r->left_out.gid))
         rlog(r->rank, r->verbose, "warning: peer GID is not IPv4-mapped\n");
 
     /* ---------- QP state transitions ---------- */
-    if (qp_to_init(r->out) != 0 || qp_to_init(r->in) != 0) {
-        rerr(r->rank, "QP -> INIT failed\n");
-        ring_free(r);
-        return USB4_RDMA_RING_ERR_SYS;
-    }
-    if (qp_to_rtr(r->out, r->right_in.qpn, r->right_in.gid,
-                  r->right_gid_index, r->mtu) != 0) {
-        rerr(r->rank, "out QP -> RTR failed\n");
-        ring_free(r);
-        return USB4_RDMA_RING_ERR_SYS;
-    }
-    if (qp_to_rts(r->out) != 0) {
-        rerr(r->rank, "out QP -> RTS failed\n");
-        ring_free(r);
-        return USB4_RDMA_RING_ERR_SYS;
-    }
-    if (qp_to_rtr(r->in, r->left_out.qpn, r->left_out.gid,
-                  r->left_gid_index, r->mtu) != 0) {
-        rerr(r->rank, "in QP -> RTR failed\n");
-        ring_free(r);
-        return USB4_RDMA_RING_ERR_SYS;
-    }
-    if (qp_to_rts(r->in) != 0) {
-        rerr(r->rank, "in QP -> RTS failed\n");
-        ring_free(r);
-        return USB4_RDMA_RING_ERR_SYS;
+    for (int l = 0; l < r->lanes; l++) {
+        if (qp_to_init(r->out[l]) != 0 || qp_to_init(r->in[l]) != 0) {
+            rerr(r->rank, "QP -> INIT failed (lane %d)\n", l);
+            ring_free(r);
+            return USB4_RDMA_RING_ERR_SYS;
+        }
+        if (qp_to_rtr(r->out[l], r->right_in.qpn[l], r->right_in.gid,
+                      r->right_gid_index, r->mtu) != 0) {
+            rerr(r->rank, "out QP -> RTR failed (lane %d)\n", l);
+            ring_free(r);
+            return USB4_RDMA_RING_ERR_SYS;
+        }
+        if (qp_to_rts(r->out[l]) != 0) {
+            rerr(r->rank, "out QP -> RTS failed (lane %d)\n", l);
+            ring_free(r);
+            return USB4_RDMA_RING_ERR_SYS;
+        }
+        if (qp_to_rtr(r->in[l], r->left_out.qpn[l], r->left_out.gid,
+                      r->left_gid_index, r->mtu) != 0) {
+            rerr(r->rank, "in QP -> RTR failed (lane %d)\n", l);
+            ring_free(r);
+            return USB4_RDMA_RING_ERR_SYS;
+        }
+        if (qp_to_rts(r->in[l]) != 0) {
+            rerr(r->rank, "in QP -> RTS failed (lane %d)\n", l);
+            ring_free(r);
+            return USB4_RDMA_RING_ERR_SYS;
+        }
     }
 
     /* ---------- collective warmup (absorbs the ~40 ms path bring-up) ----------
@@ -1322,6 +1431,7 @@ int usb4_rdma_ring_init(struct usb4_rdma_ring **ring_out,
         memcpy(info->left_gid, r->left_gid.raw, 16);
         info->discovered = r->discovered;
         info->chunk_bytes = r->chunk_bytes;
+        info->lanes = r->lanes;
     }
 
     *ring_out = r;
@@ -1361,8 +1471,17 @@ int usb4_rdma_ring_all_reduce(struct usb4_rdma_ring *r, void *buf, size_t count,
     size_t world = (size_t)r->world;
     size_t sizes[USB4_RDMA_RING_MAX_WORLD], prefix[USB4_RDMA_RING_MAX_WORLD + 1];
 
-    for (size_t p0 = 0; p0 < count;) {
-        size_t pass_elems = count - p0;
+    /* Two lanes only when the payload divides evenly; otherwise fall back to
+     * one. Every rank makes the same decision from the same count. */
+    int lanes = r->lanes;
+    if (lanes > 1 && (count % (size_t)lanes) != 0) lanes = 1;
+    size_t lcount = count / (size_t)lanes;
+
+    double t_start = r->timing ? now_s() : 0.0;
+    double t_stage = 0.0, t_post = 0.0, t_marker = 0.0, t_reduce = 0.0;
+
+    for (size_t p0 = 0; p0 < lcount;) {
+        size_t pass_elems = lcount - p0;
         if (pass_elems > world * chunk_elems) pass_elems = world * chunk_elems;
         size_t seg_elems = (pass_elems + world - 1) / world;
         size_t seg_bytes = seg_elems * es;
@@ -1375,13 +1494,19 @@ int usb4_rdma_ring_all_reduce(struct usb4_rdma_ring *r, void *buf, size_t count,
         size_t total_msg = marker_off + MARKER_SZ;
         split_sizes(pass_elems, r->world, sizes, prefix);
 
-        for (int c = 0; c < r->world; c++) {
-            char *dst = r->sbuf + (size_t)c * r->stride;
-            memset(dst, 0, r->stride);
-            size_t n = sizes[c];
-            if (n)
-                memcpy(dst, ub + (p0 + prefix[c]) * es, n * es);
+        double ts = r->timing ? now_s() : 0.0;
+        for (int l = 0; l < lanes; l++) {
+            char *lbase = r->sbuf + (size_t)l * world * r->stride;
+            size_t loff = (size_t)l * lcount;
+            for (int c = 0; c < r->world; c++) {
+                char *dst = lbase + (size_t)c * r->stride;
+                memset(dst, 0, r->stride);
+                size_t n = sizes[c];
+                if (n)
+                    memcpy(dst, ub + (loff + p0 + prefix[c]) * es, n * es);
+            }
         }
+        if (r->timing) t_stage += now_s() - ts;
 
         for (int phase = 0; phase < 2; phase++) {
             for (int step = 0; step < r->world - 1; step++) {
@@ -1393,45 +1518,112 @@ int usb4_rdma_ring_all_reduce(struct usb4_rdma_ring *r, void *buf, size_t count,
                     s = (r->rank - step + 1 + r->world) % r->world;
                     rr = (r->rank - step + r->world) % r->world;
                 }
-                uint64_t seq = ++r->seq;
-                int slot = (int)(seq % NSLOT);
-                char *src = r->sbuf + (size_t)s * r->stride;
-                char *dst_slot = r->rbuf + (size_t)slot * r->stride;
 
-                *(uint64_t *)(src + marker_off) = seq;
-                double tw0 = now_s();
-                int st = post_write(r, r->right_in.addr + (size_t)slot * r->stride,
-                                    r->right_in.rkey, src, total_msg, seq);
-                double tw1 = now_s();
-                if (st != USB4_RDMA_RING_OK) return st;
-                st = wait_marker(dst_slot, marker_off, seq,
-                                 phase ? "allgather-marker" : "reducescatter-marker");
-                double tw2 = now_s();
-                if (st != USB4_RDMA_RING_OK) return st;
-                if (tw1 - tw0 > 0.001 || tw2 - tw1 > 0.001)
-                    rlog(r->rank, r->verbose,
-                         "STALL all_reduce phase=%d step=%d seq=%lu post=%.1fms marker=%.1fms\n",
-                         phase, step, (unsigned long)seq,
-                         (tw1 - tw0) * 1e3, (tw2 - tw1) * 1e3);
-
-                char *local = r->sbuf + (size_t)rr * r->stride;
-                if (phase == 0) {
-                    if (reduce_elem(dtype, op, local, dst_slot, seg_elems) != 0) {
-                        rerr(r->rank, "unsupported dtype/op combination\n");
-                        return USB4_RDMA_RING_ERR_INVAL;
+                int slots[2];
+                if (r->serial_lanes) {
+                    /* Control mode: finish one lane before starting the next. */
+                    for (int l = 0; l < lanes; l++) {
+                        uint64_t seq = ++r->seq[l];
+                        slots[l] = (int)(seq % NSLOT);
+                        char *src = r->sbuf +
+                            ((size_t)l * world + (size_t)s) * r->stride;
+                        char *dst_slot = r->rbuf +
+                            ((size_t)l * NSLOT + (size_t)slots[l]) * r->stride;
+                        char *local = r->sbuf +
+                            ((size_t)l * world + (size_t)rr) * r->stride;
+                        *(uint64_t *)(src + marker_off) = seq;
+                        double tp = r->timing ? now_s() : 0.0;
+                        int st = post_write_async(
+                            r, l, r->right_in.addr[l] + (size_t)slots[l] * r->stride,
+                            r->right_in.rkey, src, total_msg, seq);
+                        if (st != USB4_RDMA_RING_OK) return st;
+                        st = wait_cq(r->ocq[l], "rdma_write");
+                        if (r->timing) t_post += now_s() - tp;
+                        if (st != USB4_RDMA_RING_OK) return st;
+                        double tm = r->timing ? now_s() : 0.0;
+                        st = wait_marker(dst_slot, marker_off, seq,
+                                         phase ? "allgather-marker"
+                                               : "reducescatter-marker");
+                        if (r->timing) t_marker += now_s() - tm;
+                        if (st != USB4_RDMA_RING_OK) return st;
+                        double tr = r->timing ? now_s() : 0.0;
+                        if (phase == 0) {
+                            if (reduce_elem(dtype, op, local, dst_slot, seg_elems) != 0) {
+                                rerr(r->rank, "unsupported dtype/op combination\n");
+                                return USB4_RDMA_RING_ERR_INVAL;
+                            }
+                        } else {
+                            memcpy(local, dst_slot, seg_bytes);
+                        }
+                        if (r->timing) t_reduce += now_s() - tr;
                     }
                 } else {
-                    memcpy(local, dst_slot, seg_bytes);
+                    double tp = r->timing ? now_s() : 0.0;
+                    for (int l = 0; l < lanes; l++) {
+                        uint64_t seq = ++r->seq[l];
+                        slots[l] = (int)(seq % NSLOT);
+                        char *src = r->sbuf +
+                            ((size_t)l * world + (size_t)s) * r->stride;
+                        *(uint64_t *)(src + marker_off) = seq;
+                        int st = post_write_async(
+                            r, l, r->right_in.addr[l] + (size_t)slots[l] * r->stride,
+                            r->right_in.rkey, src, total_msg, seq);
+                        if (st != USB4_RDMA_RING_OK) return st;
+                    }
+                    int st = reap_lanes(r, lanes);
+                    if (r->timing) t_post += now_s() - tp;
+                    if (st != USB4_RDMA_RING_OK) return st;
+
+                    double tm = r->timing ? now_s() : 0.0;
+                    for (int l = 0; l < lanes; l++) {
+                        char *dst_slot = r->rbuf +
+                            ((size_t)l * NSLOT + (size_t)slots[l]) * r->stride;
+                        st = wait_marker(dst_slot, marker_off, r->seq[l],
+                                         phase ? "allgather-marker"
+                                               : "reducescatter-marker");
+                        if (st != USB4_RDMA_RING_OK) return st;
+                    }
+                    if (r->timing) t_marker += now_s() - tm;
+
+                    double tr = r->timing ? now_s() : 0.0;
+                    for (int l = 0; l < lanes; l++) {
+                        char *dst_slot = r->rbuf +
+                            ((size_t)l * NSLOT + (size_t)slots[l]) * r->stride;
+                        char *local = r->sbuf +
+                            ((size_t)l * world + (size_t)rr) * r->stride;
+                        if (phase == 0) {
+                            if (reduce_elem(dtype, op, local, dst_slot, seg_elems) != 0) {
+                                rerr(r->rank, "unsupported dtype/op combination\n");
+                                return USB4_RDMA_RING_ERR_INVAL;
+                            }
+                        } else {
+                            memcpy(local, dst_slot, seg_bytes);
+                        }
+                    }
+                    if (r->timing) t_reduce += now_s() - tr;
                 }
             }
         }
 
         for (int c = 0; c < r->world; c++) {
             size_t n = sizes[c];
-            if (n)
-                memcpy(ub + (p0 + prefix[c]) * es, r->sbuf + (size_t)c * r->stride, n * es);
+            if (!n) continue;
+            for (int l = 0; l < lanes; l++)
+                memcpy(ub + ((size_t)l * lcount + p0 + prefix[c]) * es,
+                       r->sbuf + ((size_t)l * world + (size_t)c) * r->stride,
+                       n * es);
         }
         p0 += pass_elems;
+    }
+
+    if (r->timing) {
+        r->t_calls++;
+        r->t_total_us += (now_s() - t_start) * 1e6;
+        r->t_stage_us += t_stage * 1e6;
+        r->t_post_us += t_post * 1e6;
+        r->t_marker_us += t_marker * 1e6;
+        r->t_reduce_us += t_reduce * 1e6;
+        timing_report(r);
     }
     return USB4_RDMA_RING_OK;
 }
@@ -1452,8 +1644,12 @@ int usb4_rdma_ring_all_gather(struct usb4_rdma_ring *r, const void *sendbuf,
     const unsigned char *send = (const unsigned char *)sendbuf;
     unsigned char *recv = (unsigned char *)recvbuf;
 
-    for (size_t p0 = 0; p0 < count;) {
-        size_t n = count - p0;
+    int lanes = r->lanes;
+    if (lanes > 1 && (count % (size_t)lanes) != 0) lanes = 1;
+    size_t lcount = count / (size_t)lanes;
+
+    for (size_t p0 = 0; p0 < lcount;) {
+        size_t n = lcount - p0;
         if (n > chunk_elems) n = chunk_elems;
         size_t seg_bytes = n * es;
         if (seg_bytes > r->chunk_bytes || seg_bytes > r->stride - MARKER_SZ) {
@@ -1463,38 +1659,51 @@ int usb4_rdma_ring_all_gather(struct usb4_rdma_ring *r, const void *sendbuf,
         size_t marker_off = align_up(seg_bytes, 8);
         size_t total_msg = marker_off + MARKER_SZ;
 
-        memset(r->sbuf, 0, r->sbuf_sz);
-        memcpy(r->sbuf + (size_t)r->rank * r->stride, send + p0 * es, seg_bytes);
+        for (int l = 0; l < lanes; l++) {
+            char *lbase = r->sbuf + (size_t)l * (size_t)r->world * r->stride;
+            memset(lbase, 0, (size_t)r->world * r->stride);
+            memcpy(lbase + (size_t)r->rank * r->stride,
+                   send + ((size_t)l * lcount + p0) * es, seg_bytes);
+        }
 
         int block = r->rank;
         for (int step = 0; step < r->world - 1; step++) {
-            uint64_t seq = ++r->seq;
-            int slot = (int)(seq % NSLOT);
-            char *src = r->sbuf + (size_t)block * r->stride;
-            char *dst_slot = r->rbuf + (size_t)slot * r->stride;
-
-            *(uint64_t *)(src + marker_off) = seq;
-            double tw0 = now_s();
-            int st = post_write(r, r->right_in.addr + (size_t)slot * r->stride,
-                                r->right_in.rkey, src, total_msg, seq);
-            double tw1 = now_s();
+            int slots[2];
+            for (int l = 0; l < lanes; l++) {
+                uint64_t seq = ++r->seq[l];
+                slots[l] = (int)(seq % NSLOT);
+                char *src = r->sbuf +
+                    ((size_t)l * (size_t)r->world + (size_t)block) * r->stride;
+                *(uint64_t *)(src + marker_off) = seq;
+                int st = post_write_async(
+                    r, l, r->right_in.addr[l] + (size_t)slots[l] * r->stride,
+                    r->right_in.rkey, src, total_msg, seq);
+                if (st != USB4_RDMA_RING_OK) return st;
+            }
+            int st = reap_lanes(r, lanes);
             if (st != USB4_RDMA_RING_OK) return st;
-            st = wait_marker(dst_slot, marker_off, seq, "allgather-marker");
-            double tw2 = now_s();
-            if (st != USB4_RDMA_RING_OK) return st;
-            if (tw1 - tw0 > 0.001 || tw2 - tw1 > 0.001)
-                rlog(r->rank, r->verbose,
-                     "STALL all_gather step=%d seq=%lu post=%.1fms marker=%.1fms\n",
-                     step, (unsigned long)seq, (tw1 - tw0) * 1e3, (tw2 - tw1) * 1e3);
+            for (int l = 0; l < lanes; l++) {
+                char *dst_slot = r->rbuf +
+                    ((size_t)l * NSLOT + (size_t)slots[l]) * r->stride;
+                st = wait_marker(dst_slot, marker_off, r->seq[l], "allgather-marker");
+                if (st != USB4_RDMA_RING_OK) return st;
+            }
 
             int got = (block - 1 + r->world) % r->world;
-            memcpy(r->sbuf + (size_t)got * r->stride, dst_slot, seg_bytes);
+            for (int l = 0; l < lanes; l++) {
+                char *dst_slot = r->rbuf +
+                    ((size_t)l * NSLOT + (size_t)slots[l]) * r->stride;
+                memcpy(r->sbuf + ((size_t)l * (size_t)r->world + (size_t)got) * r->stride,
+                       dst_slot, seg_bytes);
+            }
             block = got;
         }
 
         for (int c = 0; c < r->world; c++)
-            memcpy(recv + ((size_t)c * count + p0) * es,
-                   r->sbuf + (size_t)c * r->stride, seg_bytes);
+            for (int l = 0; l < lanes; l++)
+                memcpy(recv + ((size_t)c * count + (size_t)l * lcount + p0) * es,
+                       r->sbuf + ((size_t)l * (size_t)r->world + (size_t)c) * r->stride,
+                       seg_bytes);
         p0 += n;
     }
     return USB4_RDMA_RING_OK;

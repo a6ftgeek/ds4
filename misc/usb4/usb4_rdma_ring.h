@@ -120,6 +120,7 @@ struct usb4_rdma_ring_info {
     uint8_t left_gid[16];
     int discovered;                 /* 1 = names came from sysfs discovery */
     size_t chunk_bytes;             /* effective internal chunk size */
+    int lanes;                      /* QP pairs in use (1, or 2 via env) */
 };
 
 struct usb4_rdma_ring;              /* opaque */

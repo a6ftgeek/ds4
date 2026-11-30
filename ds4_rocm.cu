@@ -253,8 +253,11 @@ extern "C" int ds4_gpu_tp_gate_encode(uint32_t layer, uint32_t gate) {
     if (!g_rocm_tp.row || g_rocm_tp.failed) return 0;
     if (g_tp_gate_stats < 0) g_tp_gate_stats = getenv("DS4_TP_GATE_STATS") != NULL;
     if (g_tp_gate_stats) g_tp_gate_count++;
-    /* Do not leave the graph running ahead of a remote process. */
-    const int ok = cuda_ok(cudaDeviceSynchronize(), "TP row arrival") &&
+    /* Do not leave the graph running ahead of a remote process. All ROCm
+     * launches in this backend use stream 0, so wait on that stream rather
+     * than the whole device: cudaDeviceSynchronize() also drains unrelated
+     * streams (uploads, vision) on every one of the 80 gates per token. */
+    const int ok = cuda_ok(cudaStreamSynchronize((cudaStream_t)0), "TP row arrival") &&
         g_rocm_tp.row(g_rocm_tp.ud, layer, gate, ++g_rocm_tp.row_seq);
     if (!ok) {
         g_rocm_tp.failed = true;

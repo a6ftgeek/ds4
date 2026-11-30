@@ -590,10 +590,15 @@ static int tp_ring_exchange(ds4_tp *tp, const void *out, void *in, size_t bytes,
                                    DS4_TP_RING_DTYPE_F32, DS4_TP_RING_OP_SUM,
                                    err, errlen) != 0)
             return 0;
-        const float *sum = (const float *)tp->ring_stage;
-        const float *own = (const float *)out;
-        float *dst = (float *)in;
+        const float *__restrict sum = (const float *)tp->ring_stage;
+        const float *__restrict own = (const float *)out;
+        float *__restrict dst = (float *)in;
         const size_t elems = bytes / sizeof(float);
+        /* -O3 -ffast-math vectorises this once the three buffers are known not
+         * to overlap; the previous scalar loop ran 65k iterations per gate. */
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
         for (size_t i = 0; i < elems; i++) dst[i] = sum[i] - own[i];
         return 1;
     }

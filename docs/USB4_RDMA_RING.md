@@ -1,9 +1,12 @@
 # USB4/Thunderbolt RDMA ring collectives for DS4 tensor parallelism
 
-> **Status 2026-11-24 (`feat/rocm-tp-ring` @ `79a9247`):** N-rank sharding
-> landed and world=4 now runs end to end over the USB4 ring. The "2-rank
-> only" and "NOT MEASURED" sections below are historical; see
-> [World=4 verified end to end](#world4-verified-end-to-end-2026-11-24).
+> **Status 2026-12-02 — this is production.** Four Framework Desktop nodes run
+> `DeepSeek-V4.1-Flash-Q4` at TP=4 over this ring, `-c 1048576`, vision on,
+> behind one OpenAI-compatible endpoint at ~10–13 t/s decode, of which ~84 % is
+> ring latency. The per-branch measurements below are kept as history; read
+> [Final state](#final-state-2026-12-02) at the end for the configuration that
+> shipped, the 7.34× prefill fix, and three published negative results (two
+> QP pairs, batched verify gates, packed KV).
 
 
 ## Problem
@@ -109,7 +112,7 @@ init warmup still wants a retry. This is reported rather than hidden. No
 keepalive machinery was added, because measurement did not show it is needed at
 layer-scale gaps.
 
-## DS4 inference: NOT MEASURED, and why
+## DS4 inference was NOT MEASURED at this point, and why
 
 > **Update 2026-11-23:** the backend gate described in this section was lifted
 > (`fdf2222`, `792508c`) and 2-node TP now runs on this cluster. The transport
@@ -148,7 +151,11 @@ Note also that a 4–8 GB model does not exist for DS4: the loaders validate
 exact shapes against compile-time `DS4_N_EXPERT`/`DS4_N_LAYER`, so only the
 project's own checkpoints can load, and the smallest full one is ~81 GB.
 
-## N-rank sharding is still 2-rank
+## N-rank sharding was still 2-rank (2026-11-23)
+
+> Historical: superseded by `79a9247` (world=4 sharding) and the
+> [Final state](#final-state-2026-12-02) section.
+
 
 The transport is general. The sharding around it is not, which is why
 `--tp-world-size` above 2 is refused with a reason instead of running a wrong
@@ -196,7 +203,11 @@ Options: `--transport usb4-rdma`, `--tp-world-size N`, `--tp-ring-ip ADDR`
 (repeat per rank, in rank order), `--tp-cpu-core N`. Defaults are unchanged;
 `world_size` defaults to 2 and every new field is inert unless set.
 
-## NOT verified
+## NOT verified when this was written (2026-11-23)
+
+> Historical. On the production branch the N-rank and world=4 items below are
+> verified — see [Final state](#final-state-2026-12-02). What is still
+> unverified is a mixed `USE_USB4_RDMA` build across ranks and any long soak.
 
 * **Any DS4 inference metric** — this document's original numbers predate the
   ROCm TP backend; the 2-node numbers are in the world=2 section below.
@@ -214,8 +225,10 @@ Options: `--transport usb4-rdma`, `--tp-world-size N`, `--tp-ring-ip ADDR`
 
 ## World=2: the degenerate ring as the TP=2 payload plane
 
-`--transport usb4-rdma` is allowed at world=2, which is the only world the
-sharding supports (larger worlds are still refused for the reasons above). Rank
+`--transport usb4-rdma` also runs at world=2, where both ring directions
+collapse onto a single peer. (This section describes the state before
+`79a9247` generalised the sharding to N ranks; see
+[Final state](#final-state-2026-12-02).) Rank
 0's right and left neighbour are both rank 1, so both ring directions resolve
 to the same HCA. `usb4_rdma_ring.c` opens that device once and shares the
 `ibv_context` and PD, then creates two QPs — `out` for the writes to the peer
@@ -323,6 +336,10 @@ prefill, and context capacity is already proven by the allocation above.
 
 ### Features not enabled at world=4
 
+> **Superseded the same day.** Vision was fixed at world=4 in `087bb3f` — see
+> [Final state](#final-state-2026-12-02). DSpark/MTP remains off; the
+> speculative work is in the perf branch and is a measured net loss.
+
 * **Vision** stays off. The downloadable `ds41f-vision` file is the V4.1
   sidecar; the 0731 checkpoint is rejected at `ds4.c:74106`, V4.1 vision is
   Metal-only at `ds4.c:74034`, and the 0731 weights contain no vision
@@ -336,3 +353,121 @@ prefill, and context capacity is already proven by the allocation above.
   (`ds4.c:75261`, `ds4.c:80511`). At world=4, ranks 2 and 3 abort with
   `tp: spec cycle outside worker mode` at the first spec cycle. Details and the
   single-host measurement are in `dsbench/usb4-rdma/FEATURE_STATUS.md`.
+
+## Final state (2026-12-02)
+
+What actually runs, and what superseded the sections above.
+
+### The deployment
+
+| item | value |
+|---|---|
+| nodes | 4× Framework Desktop, Ryzen AI Max+ 395 (`gfx1151`), 128 GB, Fedora + toolbox |
+| model | DeepSeek V4.1 Flash Q4 (`DeepSeek-V4.1-Flash-Q4.gguf`, 518,596,067,328 B) |
+| resident | 80.56 GiB/rank, weights sharded by per-rank expert ownership |
+| context | `-c 1048576` with compressed KV, plus the V4.1 vision encoder |
+| GTT peak | 98.74 GiB of 124, with the encoder loaded |
+| launch | `--rocm --tensor-parallel --transport usb4-rdma --tp-world-size 4 --tp-cpu-core 2`, `USB4_RING_QP_TIMEOUT=14` |
+| API | `http://192.168.1.101:8000/v1`, model id `deepseek-v4.1-flash` |
+
+`--tp-world-size` above 2 is **ROCm only** (`ds4_tp.c:1141`). The CUDA and
+Metal derived-artifact builders, the attention head split and the two-way
+logits halving are still 2-rank, so those backends refuse a larger world with
+an explanatory error rather than running a wrong split.
+
+### What changed after the sections above
+
+- **Vision works at world=4** (`087bb3f`). The "V4.1 vision requires Metal"
+  gate in `ds4.c` is compiled out for ROCm builds, and the encoder now
+  projects at the bound `projection_dim` (5120 for V4.1) instead of the
+  V4-Flash 4096, which had left 1024 of every 5120 lanes uninitialised.
+  Verified with a 560×560 image through `/v1/chat/completions`: all four
+  elements described correctly, and ranks 1–3 logged the same encoder rows as
+  rank 0 — that is the world=4 broadcast working.
+- **Text prefill is 7.34× faster** (`d6c3f84`). `ds41_tp_batch_enabled`
+  admitted only world 1 or 2, so world=4 fell back to the token-major scalar
+  path at 80 exchanges per token; and
+  `ds4_gpu_attention_output_low_q8_rows_exact_tensor` was a
+  `ROCM_UNAVAILABLE_INT` stub. Same binary, same 282-token prompt, ctx
+  1048576: **9.80 → 71.96 t/s**. Two caveats from the same run: prompts under
+  256 tokens take the 8-row short path (~13 t/s), and image prompts stay
+  token-major by design.
+- **1M context fits with headroom.** Every rank printed the same plan, and
+  `MemAvailable` on rank 0 never fell below 42.85 GiB. A 30,474-token prompt
+  with facts buried deep in it was answered exactly, at 234.42 t/s in
+  4096-token chunks.
+
+### The ring is the cost of a token
+
+Decode does **80 exchanges per token** — two gates on each of 40 layers,
+issued strictly in sequence. Measured across two A/B points, ~84 % of the
+token is ring latency and ~16 % is compute, Engram reads and the output head;
+a gate costs **~0.93–1.11 ms** end to end against a **0.529 ms** standalone
+256 KB all-reduce. The difference is ds4-side staging: a device sync, a
+256 KB memcpy into the registered slab, and the subtract pass.
+
+That is why decode sits at ~10–13 t/s and why the reason to run TP=4 is
+**capacity, not speed**: 518 GB of weights and a 1M context on machines that
+each hold 128 GB.
+
+### The 80 Gbps cable upgrade changed the link, not the ring
+
+The new cables negotiate **40 Gbps per direction** (20.0 Gb/s × 2 lanes, up
+from 20). The ring did not move, for two separate reasons:
+
+| attempt | result |
+|---|---|
+| one QP, `ib_write_bw` 64 KB / 1 MB | 8.06 / 8.65 Gb/s — unchanged; the datapath caps at ~1.08 GB/s per QP |
+| 256 KB ring all-reduce, one QP | 0.529 ms (84.7 µs/step) — unchanged |
+| two QP pairs per direction (`feat/usb4-2qp-ring`) | **6–9× slower**: 5.3 ms per 256 KB all-reduce, with `data_tx_credit_stalls` at 124k and retransmits on both pairs |
+| `native_tx_max_inflight` 32 → 256 | noise (8.31 → 9.08 Gb/s); restored to 32 |
+
+The two-QP branch is *correct* — `test_ring_sizes` reports failures=0 at both
+one and two lanes — and is kept as a published negative result, not for
+production. Production is one QP at `QP_TIMEOUT=14`; a lower timeout starts
+faster inside the library but fails the cold-path warmup with retry
+exhaustion. The 40 Gbps is unreachable from userspace with this driver, so
+the next lever is driver-side rail alignment, not ds4.
+
+### Three negative results, kept
+
+Speculative decode is the obvious fix for a ring-bound token, and it does not
+pay on this transport:
+
+- **Batched verify gates.** A 6-row verify block costs 460 ms because every
+  row pays all 80 gates — slope 62.5 ms/row, intercept 85 ms. Batching the
+  exchange cuts 480 → 80 exchanges, but a batched exchange costs **~34 ms**
+  against ~0.93 ms for a row gate, so the block still costs 2.7 s, worse than
+  decoding the six rows outright. The cause is structural: the fast multi-row
+  verbs window is gated on `world == 2` (`ds4_tp.c:2935`), and at TP=4 every
+  gate rides the USB4 ring, which has no multi-row window.
+- **N-gram drafter.** The weights-free propose path works (`0.000 ms`) and the
+  verify rows are correctly aligned, but the verify block costs one decode per
+  row, so it is a net loss: 9.38 vs 14.31 t/s free-form. Speculation cannot
+  pay until the verify block is cheaper than plain decode.
+- **Packed KV.** Bit-exact on hardware and **−4.3 GiB per 1M slot** (19,054 →
+  14,654 MiB), but ~12.8 GiB of fixed per-session workspace dominates, so it
+  cannot buy a concurrent 1M slot, and it costs 5–9 % decode. Parked behind
+  `DS4_ROCM_PACKED_KV`.
+
+All three are env-gated and default off. The audit trail with every
+`file:line` is in `dsbench/context/PHASE_FINAL_2026_11_27.md`.
+
+### Reproducing it
+
+```sh
+# all four nodes: same binary and the same build flags
+make strix-halo -j32 USE_USB4_RDMA=1
+
+# transport only, no weights
+make test-tp-ring
+./tests/test_tp_ring <rank> 4 <ip0,ip1,ip2,ip3> <port>
+```
+
+`dsbench/usb4-rdma/launch_tp4_best.sh` is the launcher the systemd unit calls;
+`dsbench/usb4-rdma/ROCM_TP_REPORT.md` and `FEATURE_STATUS.md` are the working
+logs. The ring needs `hellas-ai/thunderbolt-ibverbs` with RoCE v2 on **GID
+index 1** — index 0 is link-local and silently useless — and an 8 MiB
+`RLIMIT_MEMLOCK`, because a 512 KiB chunk is the largest `ibv_reg_mr` that
+fits. Pin the busy-poll thread with `--tp-cpu-core`: unpinned, scheduling gaps
+stretch the tail to ~10 ms and decode falls from ~10.2 to 6.43 t/s.

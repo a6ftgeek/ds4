@@ -5,6 +5,12 @@
  * IBV_WR_RDMA_WRITE, payload + trailing 64-bit marker in the same logical
  * message, receiver busy-polls the marker, responder posts no receive WQEs.
  *
+ * Provenance: original code written against the standard libibverbs API
+ * (<infiniband/verbs.h>), refactored from this project's own bench prototype
+ * ring_allreduce.c. No third-party source or header is vendored here: the
+ * thunderbolt-ibverbs driver is used only through the standard uverbs ABI,
+ * and no part of it is copied into this file.
+ *
  * Arbitrary sizes: each call is processed in ring passes. Within a pass the
  * payload is split into balanced per-rank segments (remainder to the lowest
  * ranks), each segment is padded to seg_elems internally, and one

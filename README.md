@@ -101,13 +101,24 @@ Published because these cost more than the results that did:
 
 - Four identical machines; the ring is symmetric and every rank must run the
   same binary built with the same flags (`USE_USB4_RDMA=1`).
-- `hellas-ai/thunderbolt-ibverbs` (0.3.4 tested) and a source-aware
-  `thunderbolt.ko`; RoCE v2 on **GID index 1** — index 0 is link-local and
-  silently useless.
+- [`hellas-ai/thunderbolt-ibverbs`](https://github.com/hellas-ai/thunderbolt-ibverbs)
+  (0.3.4 tested) and a source-aware `thunderbolt.ko`; RoCE v2 on **GID
+  index 1** — index 0 is link-local and silently useless.
 - `RLIMIT_MEMLOCK` ≥ 8 MiB: the ring's chunk is 512 KiB and a larger
   `ibv_reg_mr` fails with `ENOMEM`.
 - Pin the ring's busy-poll thread with `--tp-cpu-core`; without it decode
   collapses to ~6.4 t/s when the thread is descheduled.
+
+### Credits
+
+The ring stands on two projects that are not this one:
+
+- [`hellas-ai/thunderbolt-ibverbs`](https://github.com/hellas-ai/thunderbolt-ibverbs)
+  — the kernel module and rdma-core provider that turn USB4 into a verbs
+  device. The ring calls only the standard `libibverbs` API; none of that
+  code is vendored here.
+- [`kyuz0/amd-strix-halo-vllm-toolboxes`](https://github.com/kyuz0/amd-strix-halo-vllm-toolboxes)
+  — the `gfx1151` ROCm toolbox the cluster runs DS4 inside.
 
 Upstream DwarfStar is Salvatore Sanfilippo's project; everything above is the
 fork's addition, and upstream's AI-assisted-development disclosure applies to

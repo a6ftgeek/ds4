@@ -72,9 +72,11 @@ $HOME/dev/ds4-v41-pp/src` and resolves its own home, so a different account
 per node works as long as the tree sits at the same place under each home. For
 one absolute path instead, set `REPO=/opt/ds4` and clone there on all four.
 Each node also
-needs the toolbox container named by `TOOLBOX` (default `vllm-gfx1151`); see
-[STRIX_HALO.md](STRIX_HALO.md#prerequisites) for the ROCm toolbox. Set
-`TOOLBOX=""` to run `./ds4` directly when ROCm is installed on the host.
+needs the toolbox container named by `TOOLBOX` (default `vllm-gfx1151`). The
+image is
+[`kyuz0/amd-strix-halo-vllm-toolboxes`](https://github.com/kyuz0/amd-strix-halo-vllm-toolboxes),
+also linked from [STRIX_HALO.md](STRIX_HALO.md#prerequisites). Set `TOOLBOX=""`
+to run `./ds4` directly when ROCm is installed on the host.
 
 ## 1. The topology decides everything
 
@@ -134,6 +136,8 @@ dmesg | grep -i 'native_control\|source_aware'   # want source_aware
 
 ## 3. The thunderbolt-ibverbs module
 
+The module is
+[`hellas-ai/thunderbolt-ibverbs`](https://github.com/hellas-ai/thunderbolt-ibverbs).
 Build it against the **running** kernel:
 
 ```sh
@@ -249,7 +253,16 @@ environment variable (`CTX`, `VISION`, `TP_CORE`, `QP_TIMEOUT`, ...). The
 systemd unit that supervises it is
 [`ds4-tp4.service`](../dsbench/usb4-rdma/ds4-tp4.service).
 
-## 8. Failure modes worth knowing
+## 8. Credits
+
+- [`hellas-ai/thunderbolt-ibverbs`](https://github.com/hellas-ai/thunderbolt-ibverbs)
+  provides the kernel module and the rdma-core provider that expose USB4 as a
+  verbs device. The ring calls the standard `libibverbs` API; no source from
+  it is included here.
+- [`kyuz0/amd-strix-halo-vllm-toolboxes`](https://github.com/kyuz0/amd-strix-halo-vllm-toolboxes)
+  provides the `gfx1151` ROCm toolbox image.
+
+## 9. Failure modes worth knowing
 
 | Symptom | Cause |
 |---|---|

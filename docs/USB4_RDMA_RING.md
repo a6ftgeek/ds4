@@ -289,9 +289,12 @@ the library's 1.05 ms default flushed the write with retry exhaustion.
 
 * `unique_id` in sysfs is per-port/router, **not** a per-node identity;
   `device_name` is the stable identity.
-* The vendored module differs from upstream in exactly two places: the
-  `#ifndef _GNU_SOURCE` guard and the QP ACK timeout default. Both are
-  documented at their call sites and should be upstreamed.
+* `misc/usb4/usb4_rdma_ring.c` is original code written against the standard
+  `libibverbs` API and refactored from this project's own `ring_allreduce.c`
+  bench prototype. No third-party source or header is vendored. It differs
+  from that prototype in exactly two places — the `#ifndef _GNU_SOURCE`
+  guard and the QP ACK timeout default — both documented at their call
+  sites.
 
 ## World=4 verified end to end (2026-11-24)
 

@@ -47,9 +47,11 @@ To build weights rather than download them, see [GGUF tools](../gguf-tools/READM
 
 V4.1 Flash text and vision inference work on Metal. CUDA supports text with
 Q2 SSD streaming on one Spark or resident shards across two Sparks. ROCm
-supports single-host text inference with SSD streaming. It needs its own
-GGUF, tokenizer and inference graph; V4 Flash weights and DSpark support files
-are not interchangeable with it.
+supports single-host text inference with SSD streaming, and — uniquely here —
+**multi-host tensor parallelism over a USB4 RDMA ring**: four Strix Halo nodes
+run Q4 resident at 1M context, each rank owning a quarter of the routed
+experts. It needs its own GGUF, tokenizer and inference graph; V4 Flash
+weights and DSpark support files are not interchangeable with it.
 
 | Target | File size | Main weights |
 | --- | ---: | ---: |
@@ -224,7 +226,8 @@ Directional steering is supported for GLM 5.3, not GLM 5.2.
 
 PNG and JPEG input works in the CLI, native agent, and HTTP server on Metal,
 single-GPU CUDA, and ROCm. The encoder must match the model.
-V4.1 Flash vision is currently Metal-only; its setup is [above](#deepseek-v41-flash).
+V4.1 Flash vision runs on Metal and ROCm, not CUDA; its setup is
+[above](#deepseek-v41-flash).
 
 ### DeepSeek Flash Vision Experimental
 

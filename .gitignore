@@ -119,7 +119,8 @@ __pycache__/
 *.pyc
 /gguf-tools/libds4quants.dylib
 /gguf-tools/libds4quants.so
-/misc/
+/misc/*
+!/misc/usb4/
 .*.swp
 .DS_Store
 

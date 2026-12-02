@@ -1183,9 +1183,9 @@ int ds4_tp_validate_engine_options(
         }
 #endif
     }
-    /* --transport usb4-rdma is allowed at world=2: the payload plane is the
-     * degenerate 2-rank USB4 ring (tp_ring_start). world>2 is still refused
-     * above by the sharding gate. */
+    /* --transport usb4-rdma works at every supported world: world=2
+     * degenerates to a single peer, where tp_ring_start shares one HCA and
+     * one context, and world>2 runs the N-rank ring validated above. */
     bool supported_backend = opt->backend == DS4_BACKEND_METAL;
 #if !defined(__APPLE__) && !defined(DS4_NO_GPU)
     /* ROCm presents DS4_BACKEND_CUDA (see ds4_backend_uses_graph in ds4.c), so

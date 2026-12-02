@@ -18,6 +18,87 @@ We test things in integration: model loading, prompt rendering,
 tool calls, KV state, the HTTP server, and the coding agent are built and tested together.
 The repository also includes tools and data for GGUF, imatrix, quality, and speed.
 
+## This fork: a 4-node Strix Halo ring
+
+This fork ([a6ftgeek/ds4](https://github.com/a6ftgeek/ds4)) adds one thing
+upstream does not have: **tensor parallelism across four AMD Strix Halo nodes
+wired only with USB4 cables in a ring** — no switch, no 400 GbE fabric, no
+InfiniBand. Four Framework Desktop machines run DeepSeek V4.1 Flash Q4 at 1M
+context, with vision, behind one OpenAI-compatible endpoint.
+
+| | |
+|---|---|
+| nodes | 4× Framework Desktop, Ryzen AI Max+ 395 (`gfx1151`), 128 GB, Fedora + toolbox |
+| interconnect | USB4/Thunderbolt ring — node *r* reaches only `(r±1) % 4`; 40 Gbps/direction, RoCE v2, one-sided writes |
+| model | DeepSeek V4.1 Flash Q4, 518 GB, 80.56 GiB resident per rank |
+| context | 1,048,576 tokens, compressed KV, vision encoder loaded |
+| decode | ~10–13 t/s; ~84 % of a token is ring latency, ~16 % compute |
+| 256 KB ring all-reduce | 0.529 ms (84.7 µs/step), 3.97 Gbps |
+| prefill | 71.96 t/s chunked vs 9.80 t/s token-major — 7.34× on the same prompt |
+
+**Why a ring.** Each node has exactly two USB4 RDMA HCAs, one per physical
+neighbour, so the topology is a cycle and no any-to-any transport can work.
+NCCL and RCCL build their topology from PCI paths and merge the two HCAs into
+one device, so this fork carries its own collective layer (`ds4_tp_ring.c`)
+with two backends behind one contract: USB4 verbs, and a TCP ring that is also
+the automatic fallback when a rank has no verbs device.
+
+The USB4 backend uses **one-sided `IBV_WR_RDMA_WRITE` only**, with a trailing
+64-bit sequence marker inside the message that the receiver busy-polls. No
+receive WQEs are ever posted, which makes the upstream RNR-NAK driver bug
+structurally impossible rather than merely unlikely.
+
+### Branch ladder
+
+The work is a sequence, not a single branch:
+
+| Branch | What it adds |
+|---|---|
+| [`feat/usb4-rdma-ring`](https://github.com/a6ftgeek/ds4/tree/feat/usb4-rdma-ring) | the ring collective transport, N ranks, TCP fallback |
+| [`feat/rocm-tp-ring`](https://github.com/a6ftgeek/ds4/tree/feat/rocm-tp-ring) | N-rank sharding: prefill row split, per-rank expert ownership, world=4 end to end |
+| [`feat/rocm-tp-full-stack`](https://github.com/a6ftgeek/ds4/tree/feat/rocm-tp-full-stack) | Q4 + 1M context + vision at TP=4, 7.34× prefill |
+| [`feat/rocm-tp-perf`](https://github.com/a6ftgeek/ds4/tree/feat/rocm-tp-perf) | production branch — what the cluster runs |
+| [`feat/usb4-2qp-ring`](https://github.com/a6ftgeek/ds4/tree/feat/usb4-2qp-ring) | negative result: two QP pairs per direction, kept for the measurement |
+
+Read [the ring design and measurements](https://github.com/a6ftgeek/ds4/blob/feat/rocm-tp-perf/docs/USB4_RDMA_RING.md),
+and [the operations log](https://github.com/a6ftgeek/ds4/blob/feat/rocm-tp-perf/dsbench/usb4-rdma/FEATURE_STATUS.md)
+for the working history.
+
+### What did not work
+
+Published because these cost more than the results that did:
+
+- **Two QP pairs per direction.** A 40 Gbps cable upgrade is real at the PHY,
+  and two QPs recover ~18.4 Gb/s in `ib_write_bw` — but in the ring a second
+  QP pair is **6–9× slower** (5.3 ms vs 0.53 ms per 256 KB all-reduce), because
+  the driver credit-stalls and retransmits. One QP caps at ~1.08 GB/s, and that
+  cap is the driver, not the wire.
+- **Batching the speculative verify block.** A 6-row block costs 460 ms because
+  every row pays all 80 per-layer gates. Batching cuts 480 → 80 exchanges, but
+  a batched exchange costs ~34 ms on this transport against ~0.93 ms for a row
+  gate, so the block still costs 2.7 s. The fast multi-row verbs window is
+  gated on `world == 2` (`ds4_tp.c:2935`), so TP=4 has no multi-row ring window
+  at all.
+- **Packed KV.** Verified bit-exact and −4.3 GiB per 1M slot, but ~12.8 GiB of
+  fixed per-session workspace dominates, so it cannot buy a concurrent slot,
+  and it costs 5–9 % decode. Parked behind `DS4_ROCM_PACKED_KV`.
+
+### Requirements
+
+- Four identical machines; the ring is symmetric and every rank must run the
+  same binary built with the same flags (`USE_USB4_RDMA=1`).
+- `hellas-ai/thunderbolt-ibverbs` (0.3.4 tested) and a source-aware
+  `thunderbolt.ko`; RoCE v2 on **GID index 1** — index 0 is link-local and
+  silently useless.
+- `RLIMIT_MEMLOCK` ≥ 8 MiB: the ring's chunk is 512 KiB and a larger
+  `ibv_reg_mr` fails with `ENOMEM`.
+- Pin the ring's busy-poll thread with `--tp-cpu-core`; without it decode
+  collapses to ~6.4 t/s when the thread is descheduled.
+
+Upstream DwarfStar is Salvatore Sanfilippo's project; everything above is the
+fork's addition, and upstream's AI-assisted-development disclosure applies to
+it too.
+
 ## Supported hardware
 
 * **Metal**, the primary target, on Macs with 64 GB (for Qwen Flash next) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.

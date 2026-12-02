@@ -26,6 +26,13 @@ wired only with USB4 cables in a ring** — no switch, no 400 GbE fabric, no
 InfiniBand. Four Framework Desktop machines run DeepSeek V4.1 Flash Q4 at 1M
 context, with vision, behind one OpenAI-compatible endpoint.
 
+```sh
+git clone -b strix-halo-ring-v1 https://github.com/a6ftgeek/ds4.git
+```
+
+(Upstream's `Start Here` below clones `antirez/ds4`; the command above
+fetches this fork at the tagged ring release.)
+
 | | |
 |---|---|
 | nodes | 4× Framework Desktop, Ryzen AI Max+ 395 (`gfx1151`), 128 GB, Fedora + toolbox |

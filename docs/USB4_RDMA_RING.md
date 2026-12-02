@@ -184,6 +184,10 @@ and stops.
 
 ## Reproduction
 
+Host-side prerequisites (source-aware kernel module, verbs provider, GID
+index) are in [USB4_RDMA_SETUP.md](USB4_RDMA_SETUP.md); this section only
+covers building and running the engine.
+
 ```sh
 # Build both ways; only the second needs libibverbs.
 make strix-halo -j32

@@ -56,6 +56,46 @@ Historical PRO Q2 measurements on the M3 Ultra are retained in this chart:
 
 ![PRO Q2 on M3 Ultra](../speed-bench/pro_model_m3_ultra_ts.svg)
 
+## Four-node Strix Halo ring (DeepSeek V4.1 Flash Q4)
+
+Recorded baselines from the reference ring, not a fresh run of every commit.
+The transport is a switchless USB4 ring; see
+[the ring document](USB4_RDMA_RING.md) for the design and
+[the host setup guide](USB4_RDMA_SETUP.md) before trying to reproduce it.
+
+| Metric | Value | Condition |
+| --- | ---: | --- |
+| 256 KB ring all-reduce, 4 ranks | 0.529 ms | 84.7 us/step, 3.97 Gb/s, 100 iterations |
+| 1 MB ring all-reduce | 1.898 ms | 4.42 Gb/s, 20 iterations |
+| prefill, chunked | 71.96 t/s | Q4, 282-token prompt, 1M ctx configuration |
+| prefill, token-major (before the fix) | 9.80 t/s | same binary, same prompt |
+| decode, warm | 10.07-10.49 t/s | production Q4, three prompts, greedy |
+| cold-4K TTFT | 33.1-35.1 s | production Q4 |
+| resident weights | 80.56 GiB/rank | Q4, 1M ctx plus vision |
+
+The shape of these numbers is the point: **about 84 % of a decode token is ring
+latency and about 16 % is compute.** Decode issues 80 exchanges per token (two
+gates on each of 40 layers) at roughly 0.93-1.11 ms each, against a 0.529 ms
+standalone 256 KB all-reduce. The difference is ds4-side staging, not the wire.
+
+Consequences when reading them:
+
+- TP=4 here buys **capacity**, not speed. A single node is faster per token;
+  four nodes are what fit 518 GB of Q4 weights at 1M context.
+- More wire bandwidth does not help at one QP, and two QPs measured 6-9x
+  slower. Both results, plus the batched-gate and packed-KV dead ends, are in
+  [the ring document](USB4_RDMA_RING.md#final-state-2026-12-02).
+- Prefill depends heavily on prompt length: prompts under 256 tokens take an
+  8-row short path, and image prompts stay token-major by design.
+
+`dsbench/usb4-rdma/serving_baseline.py` reproduces the decode and TTFT rows over
+the HTTP API:
+
+```sh
+DS4_API=http://192.168.1.101:8000/v1/chat/completions \
+    python3 dsbench/usb4-rdma/serving_baseline.py
+```
+
 ## What to compare next
 
 - For SSD streaming, record the effective cache and distinguish cold startup

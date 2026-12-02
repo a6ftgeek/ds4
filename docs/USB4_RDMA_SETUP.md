@@ -15,6 +15,67 @@ cluster (4× Framework Desktop, Ryzen AI Max+ 395, Fedora). Read
 measured numbers, and [DISTRIBUTED.md](DISTRIBUTED.md) for how tensor
 parallelism uses it.
 
+## Before you build
+
+Four prerequisites that the build system cannot supply. Each one stops a first
+run later, in a way that is hard to attribute.
+
+**1. Weights, on every node.**
+
+```sh
+./download_model.sh ds41f-q4      # ~483 GiB, the language model
+./download_model.sh ds41f-vision  # ~19 GiB, the vision encoder
+```
+
+Both land under `gguf/`, which the launcher passes to every rank. Budget
+**~500 GB of fast local NVMe per node**: the Engram tables are read from disk
+during inference, so a network mount shows up as decode stalls rather than as
+an error.
+
+**2. GPU-visible memory.** A four-node Q4 rank holds ~80 GiB of weights plus a
+1M-token KV cache and peaks near 99 GiB of GTT. If `rocminfo` reports a much
+smaller pool, raise it with the boot parameters in
+[STRIX_HALO.md](STRIX_HALO.md#gpu-visible-memory) and reboot:
+
+```text
+amdgpu.gttsize=126976 ttm.pages_limit=32505856 ttm.page_pool_size=32505856
+```
+
+These are a starting point for 128 GB machines, not an allocation budget. Do
+not disable the IOMMU to copy someone else's numbers.
+
+**3. Key-only SSH from rank 0.** The launcher starts ranks 1-3 remotely over
+`ssh node2`, `node3`, `node4`. On node1, `~/.ssh/config` with your own
+addresses and account:
+
+```
+Host node1
+    HostName 192.0.2.11
+    User YOUR_USER
+Host node2
+    HostName 192.0.2.12
+    User YOUR_USER
+Host node3
+    HostName 192.0.2.13
+    User YOUR_USER
+Host node4
+    HostName 192.0.2.14
+    User YOUR_USER
+```
+
+Then `ssh -o BatchMode=yes node2 true` must succeed without a prompt. Only
+node1 needs outbound access; the ring itself is symmetric.
+
+**4. The same checkout path everywhere, and the container.** Rank 0 runs the
+checkout at `$REPO`, and by default each worker is told to `cd
+$HOME/dev/ds4-v41-pp/src` and resolves its own home, so a different account
+per node works as long as the tree sits at the same place under each home. For
+one absolute path instead, set `REPO=/opt/ds4` and clone there on all four.
+Each node also
+needs the toolbox container named by `TOOLBOX` (default `vllm-gfx1151`); see
+[STRIX_HALO.md](STRIX_HALO.md#prerequisites) for the ROCm toolbox. Set
+`TOOLBOX=""` to run `./ds4` directly when ROCm is installed on the host.
+
 ## 1. The topology decides everything
 
 A four-node daisy chain is a **ring**, not a switch:
@@ -181,12 +242,12 @@ make test-tp-ring
 ```
 
 The four-node launch used on the reference cluster is
-[`dsbench/usb4-rdma/launch_tp4_best.sh`](../../dsbench/usb4-rdma/launch_tp4_best.sh):
+[`dsbench/usb4-rdma/launch_tp4_best.sh`](../dsbench/usb4-rdma/launch_tp4_best.sh):
 it starts ranks 1-3 on node2-4 over passwordless SSH, then rank 0 as
 `ds4-server` here, and waits for `/v1/models`. Its header documents every
 environment variable (`CTX`, `VISION`, `TP_CORE`, `QP_TIMEOUT`, ...). The
 systemd unit that supervises it is
-[`ds4-tp4.service`](../../dsbench/usb4-rdma/ds4-tp4.service).
+[`ds4-tp4.service`](../dsbench/usb4-rdma/ds4-tp4.service).
 
 ## 8. Failure modes worth knowing
 

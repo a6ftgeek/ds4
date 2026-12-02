@@ -28,6 +28,11 @@
 #                        with the default of 1 even when --dspark is on.
 #      LOGDIR (/tmp/ds4-tp4)                 LOG_MODE (file|journal)
 #      START_TIMEOUT (900 seconds)
+#      REPO ($HOME/dev/ds4-v41-pp/src)       rank-0 checkout; when set, also sent
+#                                            verbatim to the worker nodes
+#      RING_IPS ("192.168.1.101 ... 104")    space-separated, rank order
+#      HOSTS ("node1 node2 node3 node4")     space-separated ssh targets
+#      TOOLBOX (vllm-gfx1151)                toolbox container; "" runs ./ds4 directly
 #
 # DSpark is opt-in: DSPARK=1 loads the drafter on ALL four ranks (the verify
 # block is mirrored by every rank) and adds --dspark --mtp-model to each.
@@ -64,8 +69,12 @@ DSPARK_EXACT=${DSPARK_EXACT:-0}
 DSPARK_STATS=${DSPARK_STATS:-0}
 MTP_DRAFT=${MTP_DRAFT:-4}
 TRACE_PATH=${TRACE_PATH:-}
-IPS=(192.168.1.101 192.168.1.102 192.168.1.103 192.168.1.104)
-HOSTS=(node1 node2 node3 node4)
+TOOLBOX=${TOOLBOX-vllm-gfx1151}
+
+# Rank addresses (rank 0 first) and ssh targets. Both are space-separated and
+# overridable, e.g. RING_IPS="10.0.0.11 10.0.0.12 10.0.0.13 10.0.0.14".
+IPS=(${RING_IPS:-192.168.1.101 192.168.1.102 192.168.1.103 192.168.1.104})
+HOSTS=(${HOSTS:-node1 node2 node3 node4})
 SSH=(ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
 
 ring=()
@@ -93,10 +102,15 @@ if [ -n "$TRACE_PATH" ]; then trace=(--trace "$TRACE_PATH"); fi
 
 container() {  # container <rank> <binary> <extra args...>
     local r=$1 bin=$2; shift 2
-    toolbox run -c vllm-gfx1151 -- env USB4_RING_QP_TIMEOUT="$QP_TIMEOUT" ${ENVV:-} \
-        "$bin" -m "$MODEL" -c "$CTX" -n "$NTOK" --rocm \
-        --tensor-parallel --transport usb4-rdma --tp-world-size 4 "${ring[@]}" \
-        --tp-cpu-core "$TP_CORE" "$@" ${vis[@]+"${vis[@]}"} ${spark[@]+"${spark[@]}"} ${mtp[@]+"${mtp[@]}"}
+    local -a cmd=(env USB4_RING_QP_TIMEOUT="$QP_TIMEOUT" ${ENVV:-}
+        "$bin" -m "$MODEL" -c "$CTX" -n "$NTOK" --rocm
+        --tensor-parallel --transport usb4-rdma --tp-world-size 4 "${ring[@]}"
+        --tp-cpu-core "$TP_CORE" "$@" ${vis[@]+"${vis[@]}"} ${spark[@]+"${spark[@]}"} ${mtp[@]+"${mtp[@]}"})
+    if [ -n "$TOOLBOX" ]; then
+        toolbox run -c "$TOOLBOX" -- "${cmd[@]}"
+    else
+        "${cmd[@]}"
+    fi
 }
 
 worker_ok() {  # worker_ok <host>
@@ -133,11 +147,21 @@ stop_ranks() {
 }
 
 start_workers() {
-    local r h
+    local r h remote remote_repo
+    # Rank 0 uses $REPO. Workers are sent the historical "$HOME/..." string
+    # unexpanded unless REPO was set explicitly, so each node resolves its own
+    # home: the reference cluster runs a different account per node
+    # (node_two, node_three, ...), so an absolute path from node1 would miss.
+    remote_repo=$REPO
+    [ "$REPO" = "$HOME/dev/ds4-v41-pp/src" ] && remote_repo='$HOME/dev/ds4-v41-pp/src'
     for ((r = 1; r < 4; r++)); do
         h=${HOSTS[$r]}
-        setsid "${SSH[@]}" "$h" \
-            "cd \$HOME/dev/ds4-v41-pp/src && setsid nohup env USB4_RING_QP_TIMEOUT=$QP_TIMEOUT ${ENVV:-} toolbox run -c vllm-gfx1151 -- env USB4_RING_QP_TIMEOUT=$QP_TIMEOUT ${ENVV:-} ./ds4 -m $MODEL -c $CTX -n $NTOK --rocm --tensor-parallel --transport usb4-rdma --tp-world-size 4 ${ring[*]} --tp-cpu-core $TP_CORE ${spark[*]:-} --role worker --tp-rank $r --coordinator ${IPS[0]} $RING_PORT > /tmp/ds4-tp4_r${r}.log 2>&1 < /dev/null &" \
+        remote="cd $remote_repo && setsid nohup env USB4_RING_QP_TIMEOUT=$QP_TIMEOUT ${ENVV:-} "
+        if [ -n "$TOOLBOX" ]; then
+            remote+="toolbox run -c $TOOLBOX -- env USB4_RING_QP_TIMEOUT=$QP_TIMEOUT ${ENVV:-} "
+        fi
+        remote+="./ds4 -m $MODEL -c $CTX -n $NTOK --rocm --tensor-parallel --transport usb4-rdma --tp-world-size 4 ${ring[*]} --tp-cpu-core $TP_CORE ${spark[*]:-} --role worker --tp-rank $r --coordinator ${IPS[0]} $RING_PORT > /tmp/ds4-tp4_r${r}.log 2>&1 < /dev/null &"
+        setsid "${SSH[@]}" "$h" "$remote" \
             >/dev/null 2>&1 < /dev/null &
         echo "ds4-tp4: starting rank $r on $h"
     done

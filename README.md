@@ -66,8 +66,10 @@ snapshot whose docs describe the state at that commit, not the final one.
 branch to read and build.
 
 Read [the ring design and measurements](https://github.com/a6ftgeek/ds4/blob/feat/rocm-tp-perf/docs/USB4_RDMA_RING.md),
+[how to build the host side](https://github.com/a6ftgeek/ds4/blob/feat/rocm-tp-perf/docs/USB4_RDMA_SETUP.md),
 and [the operations log](https://github.com/a6ftgeek/ds4/blob/feat/rocm-tp-perf/dsbench/usb4-rdma/FEATURE_STATUS.md)
-for the working history.
+for the working history. Reproduction commands for the measured numbers are
+in [performance](https://github.com/a6ftgeek/ds4/blob/feat/rocm-tp-perf/docs/PERFORMANCE.md).
 
 ### What did not work
 

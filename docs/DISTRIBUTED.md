@@ -6,7 +6,7 @@ There are two modes:
 
 | Mode | Split | Main use |
 | --- | --- | --- |
-| Tensor parallelism | Routed experts and per-layer work across two Macs or two Sparks | Resident inference with lower per-token work on each GPU |
+| Tensor parallelism | Routed experts and per-layer work across two Macs, two Sparks, or 2–4 Strix Halo nodes in a USB4 ring | Resident inference with lower per-token work on each GPU |
 | Pipeline parallelism | Complete layer ranges across several machines | Fit larger models and overlap long prefills |
 
 These are separate from [tensor parallelism across CUDA cards](CUDA_MULTI_GPU.md).

@@ -72,6 +72,10 @@ Use Q2 with SSD streaming on a 128 GB machine:
   --ssd-streaming --ctx 4096
 ```
 
+On four nodes the same model runs resident at Q4 instead of streamed at Q2,
+sharded across a switchless USB4 RDMA ring at 1M context; see
+[the ring document](USB4_RDMA_RING.md) for that configuration.
+
 The 341 GiB GGUF includes disk-only Engram tables. Keep it on a fast local
 SSD and start with automatic cache sizing. The matching
 [V4.1 DSpark](SPECULATIVE_DECODING.md#deepseek-v41-flash-dspark) support file

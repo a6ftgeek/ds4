@@ -112,7 +112,7 @@ init warmup still wants a retry. This is reported rather than hidden. No
 keepalive machinery was added, because measurement did not show it is needed at
 layer-scale gaps.
 
-## DS4 inference: NOT MEASURED, and why
+## DS4 inference was NOT MEASURED at this point, and why
 
 > **Update 2026-11-23:** the backend gate described in this section was lifted
 > (`fdf2222`, `792508c`) and 2-node TP now runs on this cluster. The transport
@@ -203,7 +203,11 @@ Options: `--transport usb4-rdma`, `--tp-world-size N`, `--tp-ring-ip ADDR`
 (repeat per rank, in rank order), `--tp-cpu-core N`. Defaults are unchanged;
 `world_size` defaults to 2 and every new field is inert unless set.
 
-## NOT verified
+## NOT verified when this was written (2026-11-23)
+
+> Historical. On the production branch the N-rank and world=4 items below are
+> verified — see [Final state](#final-state-2026-12-02). What is still
+> unverified is a mixed `USE_USB4_RDMA` build across ranks and any long soak.
 
 * **Any DS4 inference metric** — this document's original numbers predate the
   ROCm TP backend; the 2-node numbers are in the world=2 section below.
@@ -221,8 +225,10 @@ Options: `--transport usb4-rdma`, `--tp-world-size N`, `--tp-ring-ip ADDR`
 
 ## World=2: the degenerate ring as the TP=2 payload plane
 
-`--transport usb4-rdma` is allowed at world=2, which is the only world the
-sharding supports (larger worlds are still refused for the reasons above). Rank
+`--transport usb4-rdma` also runs at world=2, where both ring directions
+collapse onto a single peer. (This section describes the state before
+`79a9247` generalised the sharding to N ranks; see
+[Final state](#final-state-2026-12-02).) Rank
 0's right and left neighbour are both rank 1, so both ring directions resolve
 to the same HCA. `usb4_rdma_ring.c` opens that device once and shares the
 `ibv_context` and PD, then creates two QPs — `out` for the writes to the peer

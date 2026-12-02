@@ -17,6 +17,19 @@ make ds4_test ds4_agent_test test-session-state
 ./ds4_agent_test
 ```
 
+Network tensor parallelism has model-free checks of its own. The ring tests
+need four ranks but no weights; `make test-tp-ring` runs them on loopback:
+
+```sh
+make test-tp-ring
+make tests/test_tp_rdma tests/test_tp_tcp tests/test_tp_link
+./tests/test_tp_ring <rank> 4 <ip0,ip1,ip2,ip3> <port>   # across real nodes
+```
+
+A transport change needs all four ranks and both directions; a local
+command-parser test is not a ring test. The USB4 backend additionally needs the
+host setup in [USB4_RDMA_SETUP.md](USB4_RDMA_SETUP.md).
+
 On Metal, small GPU tensor tests are available without loading a full GGUF:
 
 ```sh

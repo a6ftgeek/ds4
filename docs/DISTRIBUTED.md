@@ -177,7 +177,8 @@ make test-tp-ring                                  # four ranks on loopback
 
 See [USB4_RDMA_RING.md](USB4_RDMA_RING.md) for the design, the four-node
 collective numbers, the production configuration and the measurements that did
-not pan out.
+not pan out. Host prerequisites - source-aware kernel module, verbs provider,
+GID selection - are in [USB4_RDMA_SETUP.md](USB4_RDMA_SETUP.md).
 
 Build with `USE_USB4_RDMA=1` to compile the verbs backend; the default build
 needs no RDMA headers or libraries and links nothing extra. Pass

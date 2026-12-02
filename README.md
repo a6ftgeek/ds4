@@ -60,6 +60,11 @@ The work is a sequence, not a single branch:
 | [`feat/rocm-tp-perf`](https://github.com/a6ftgeek/ds4/tree/feat/rocm-tp-perf) | production branch — what the cluster runs |
 | [`feat/usb4-2qp-ring`](https://github.com/a6ftgeek/ds4/tree/feat/usb4-2qp-ring) | negative result: two QP pairs per direction, kept for the measurement |
 
+The first three branches are historical milestones: each is a working
+snapshot whose docs describe the state at that commit, not the final one.
+`feat/usb4-2qp-ring` is a preserved experiment. `feat/rocm-tp-perf` is the
+branch to read and build.
+
 Read [the ring design and measurements](https://github.com/a6ftgeek/ds4/blob/feat/rocm-tp-perf/docs/USB4_RDMA_RING.md),
 and [the operations log](https://github.com/a6ftgeek/ds4/blob/feat/rocm-tp-perf/dsbench/usb4-rdma/FEATURE_STATUS.md)
 for the working history.
